@@ -12,6 +12,12 @@ A file for [guiding coding agents](https://agents.md/).
   - Prefer to run targeted tests with `-Dtest-filter` because the full
     test suite is slow to run.
 - **Test filter (Zig)**: `zig build test -Dtest-filter=<test name>`
+- **Local macOS UI tests:** Run `panejet-ui-test` from the repository root.
+  Pass XCUITest selectors through the wrapper, for example:
+  `panejet-ui-test -only-testing:GhosttyUITests/GhosttyTitleUITests/testTitle`.
+  On the local test Mac, use `~/.local/bin/panejet-ui-test` if it is
+  outside `PATH`. The wrapper selects ABC before running and restores the
+  previous input source on success, failure, or a handled interruption.
 - **Formatting (Zig)**: `zig fmt .`
 - **Formatting (Swift)**: `swiftlint lint --strict --fix`
 - **Formatting (other)**: `prettier -w .`
