@@ -10,7 +10,7 @@ if [ "$#" -ne 0 ]; then
     exit 2
 fi
 
-source_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 bin_dir="$HOME/.local/bin"
 mkdir -p "$bin_dir"
 temporary=$(mktemp "$bin_dir/.panejet-ui-test.XXXXXXXX")
