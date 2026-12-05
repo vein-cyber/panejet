@@ -10,6 +10,30 @@
   - Output: `macos/build/<configuration>/PaneJet.app` (e.g. `macos/build/Debug/PaneJet.app`)
 - Run unit tests directly with `macos/build.nu --action test`
 
+## Local UI tests
+
+Run `macos/install-ui-test` from the checkout root to install
+`~/.local/bin/panejet-ui-test`. Run the installer again after changes to
+`macos/ui-test.c`. From any PaneJet checkout, run a single test with
+
+```sh
+panejet-ui-test -only-testing:GhosttyUITests/GhosttyTitleUITests/testTitle
+```
+
+The command defaults to the Ghostty scheme in the current checkout, runs
+`GhosttyUITests`, and forwards Xcode options such as `-derivedDataPath` and
+`-resultBundlePath`. Use `panejet-ui-test test-without-building -xctestrun PATH`
+with an existing test build. Use `panejet-ui-test --current-input-source` to
+read the selected source in the active graphical login session.
+
+Before launching Xcode, the command confirms that Apple ABC is selected. It
+restores the source that was active at launch after the tests finish or after
+Xcode exits in response to HUP, INT, QUIT, or TERM. A second invocation in the
+same login fails while a test holds the input-source lock. Restoration errors
+appear on stderr, and the Xcode exit status is preserved. If the wrapper is
+killed with SIGKILL or the session ends before cleanup, restore the source
+manually in the input menu.
+
 ## AppleScript
 
 - The AppleScript scripting definition is in `macos/Ghostty.sdef`.
