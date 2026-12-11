@@ -4606,6 +4606,26 @@
         }
       }
     },
+    "Left Tab": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "左侧标签页"
+          }
+        }
+      }
+    },
+    "Right Tab": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "右侧标签页"
+          }
+        }
+      }
+    },
     "After the Current Tab": {
       "localizations": {
         "zh-Hans": {
