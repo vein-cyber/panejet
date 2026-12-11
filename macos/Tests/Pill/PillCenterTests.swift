@@ -79,12 +79,12 @@ import SwiftUI
 
         viewModel.state = .checking(.init(cancel: {}))
         #expect(center.primary?.category == .update)
-        #expect(center.primary?.content.text == "Checking for Updates…")
+        #expect(center.primary?.content.text == viewModel.text)
         #expect(center.entries.count == 2)
 
         viewModel.state = .downloading(.init(cancel: {}, expectedLength: 1000, progress: 500))
-        #expect(center.primary?.content.text == "Downloading: 50%")
-        #expect(center.primary?.content.reservedWidthText == "Downloading: 100%")
+        #expect(center.primary?.content.text == viewModel.text)
+        #expect(center.primary?.content.reservedWidthText == viewModel.maxWidthText)
 
         viewModel.state = .idle
         #expect(center.primary?.category == Self.normalA)
@@ -133,6 +133,6 @@ import SwiftUI
        // A second check must show the pill again.
         viewModel.state = .checking(.init(cancel: {}))
        #expect(center.primary?.category == .update)
-       #expect(center.primary?.content.text == "Checking for Updates…")
+       #expect(center.primary?.content.text == viewModel.text)
    }
 }

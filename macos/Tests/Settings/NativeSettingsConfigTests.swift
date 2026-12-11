@@ -283,6 +283,7 @@ struct NativeSettingsConfigTests {
         #expect(defaults["copy-on-select"] == "primary")
         #expect(defaults["font-style"] == "default")
         #expect(defaults["macos-titlebar-style"] == "transparent")
+        #expect(defaults["window-close-tab-focus"] == "right")
         #expect(defaults["scrollback-limit-bytes"] == "50000000")
         #expect(defaults["scrollback-limit-lines"] == "unlimited")
         #expect(defaults["selection-word-chars"]?.hasPrefix(" \t") == true)

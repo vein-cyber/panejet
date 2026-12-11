@@ -221,6 +221,9 @@ struct NativeSetting: Identifiable {
         .init("window-new-tab-position", String(localized: "New Tab Position"), choices: [
             .init("current", String(localized: "After the Current Tab")), .init("end", String(localized: "At the End")),
         ]),
+        .init("window-close-tab-focus", String(localized: "Tab to Focus After Closing"), choices: [
+            .init("left", String(localized: "Left")), .init("right", String(localized: "Right")),
+        ]),
         .init("theme", String(localized: "Theme"), format: .theme,
               help: String(localized: "Choose a built-in theme or enter a theme name or path.")),
         .init("background", String(localized: "Background Color"), format: .color),

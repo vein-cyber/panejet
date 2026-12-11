@@ -60,8 +60,8 @@ struct NativeSettingsSection: Identifiable {
         .init(.terminal, String(localized: "Copy and Paste"),
               "copy-on-select clipboard-trim-trailing-spaces clipboard-paste-protection clipboard-paste-bracketed-safe selection-clear-on-copy"),
         .init(.window, String(localized: "Tabs and Splits"),
-              "window-new-tab-position window-inherit-working-directory tab-inherit-working-directory split-inherit-working-directory " +
-              "window-inherit-font-size unfocused-split-opacity"),
+              "window-new-tab-position window-close-tab-focus window-inherit-working-directory " +
+              "tab-inherit-working-directory split-inherit-working-directory window-inherit-font-size unfocused-split-opacity"),
         .init(.window, String(localized: "Title Bar"),
               "macos-titlebar-style title macos-titlebar-proxy-icon macos-window-shadow macos-window-buttons window-title-font-family"),
         .init(.window, String(localized: "Layout"),
