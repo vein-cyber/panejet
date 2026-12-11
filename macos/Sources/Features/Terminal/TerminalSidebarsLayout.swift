@@ -146,7 +146,13 @@ struct TerminalSidebarsLayout<Tabs: View, Files: View, Terminal: View>: View {
             : (tabsVisible ? tabsPreference : nil)
         return ZStack {
             Color.clear.contentShape(Rectangle())
-            Rectangle().fill(appearance?.border ?? Color.primary.opacity(0.12)).frame(width: 1)
+            Rectangle()
+                .fill(appearance?.border ?? Color.primary.opacity(0.12))
+                .frame(width: TerminalSidebarWidths.divider)
+                .background {
+                    // The divider has its own layout space, so it needs the sidebar tint beneath the line.
+                    if let appearance { Color(nsColor: appearance.background) }
+                }
         }
         .frame(width: 9)
         .backport.pointerStyle(.resizeLeftRight)
