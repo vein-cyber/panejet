@@ -68,7 +68,8 @@ pub fn configurationAllows(stdout: []const u8) bool {
         const key = line[0..separator];
         const value = line[separator + 1 ..];
         if (std.mem.eql(u8, key, "requesttty")) {
-            tty = std.mem.eql(u8, value, "auto") or std.mem.eql(u8, value, "yes") or std.mem.eql(u8, value, "force");
+            tty = std.mem.eql(u8, value, "auto") or std.mem.eql(u8, value, "true") or
+                std.mem.eql(u8, value, "yes") or std.mem.eql(u8, value, "force");
         } else if (std.mem.eql(u8, key, "sessiontype")) {
             session = std.mem.eql(u8, value, "default");
         } else if (std.mem.eql(u8, key, "remotecommand")) {

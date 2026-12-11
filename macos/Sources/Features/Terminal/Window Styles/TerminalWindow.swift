@@ -22,8 +22,8 @@ class TerminalWindow: NSWindow {
     /// Reset split zoom button in titlebar
     private let resetZoomAccessory = NSTitlebarAccessoryViewController()
 
-    /// Update notification UI in titlebar
-    private(set) var updateAccessory = NSTitlebarAccessoryViewController()
+    /// Pill (updates and other prompts) in the titlebar
+    private let pillAccessory = NSTitlebarAccessoryViewController()
 
     private(set) lazy var fileBrowserAccessory = SidebarTitlebarAccessory { [weak self] in
         (self?.windowController as? BaseTerminalController)?.toggleFileBrowser(self)
@@ -65,9 +65,9 @@ class TerminalWindow: NSWindow {
         delegate: self
     )
 
-    /// Whether this window supports the update accessory. If this is false, then views within this
-    /// window should determine how to show update notifications.
-    var supportsUpdateAccessory: Bool {
+    /// Whether this window supports the pill accessory. If this is false, then views within this
+    /// window should determine how to show the pill.
+    var supportsPillAccessory: Bool {
         // Native window supports it.
         true
     }
@@ -174,11 +174,13 @@ class TerminalWindow: NSWindow {
             addTitlebarAccessoryViewController(resetZoomAccessory)
             resetZoomAccessory.view.translatesAutoresizingMaskIntoConstraints = false
 
-            // Create update notification accessory
-            if supportsUpdateAccessory {
-                updateAccessory.layoutAttribute = .right
-                updateAccessory.view = makeUpdateAccessoryView(model: appDelegate.updateViewModel)
-                addTitlebarAccessoryViewController(updateAccessory)
+            if supportsPillAccessory {
+                pillAccessory.layoutAttribute = .right
+                pillAccessory.view = PillAccessoryContainer(
+                    center: appDelegate.pillCenter,
+                    trailingInset: supportsFileBrowserAccessory ? 0 : SidebarTitlebarAccessory.outerInset
+                ) { [weak self] in self?.refreshTitlebarTabStrip() }
+                addTitlebarAccessoryViewController(pillAccessory)
             }
         }
 
@@ -199,12 +201,6 @@ class TerminalWindow: NSWindow {
 
         // Get our saved level
         level = UserDefaults.ghostty.value(forKey: Self.defaultLevelKey) as? NSWindow.Level ?? .normal
-    }
-
-    func makeUpdateAccessoryView(model: UpdateViewModel) -> NSView {
-        UpdateAccessoryContainer(
-            model: model, trailingInset: supportsFileBrowserAccessory ? 0 : SidebarTitlebarAccessory.outerInset
-        ) { [weak self] in self?.refreshTitlebarTabStrip() }
     }
 
     // Both of these must be true for windows without decorations to be able to
@@ -446,7 +442,7 @@ class TerminalWindow: NSWindow {
             removeTitlebarAccessoryViewController(at: idx)
         }
 
-        // We don't need to do this with the update accessory. I don't know why but
+        // We don't need to do this with the pill accessory. I don't know why but
         // everything works fine.
     }
 
@@ -860,14 +856,14 @@ class TerminalWindow: NSWindow {
 // MARK: SwiftUI View
 
 /// Keep native vertical layout separate from the pill's changing intrinsic width.
-private final class UpdateAccessoryContainer: NSStackView {
-    private let pill: NonDraggableHostingView<TerminalWindow.UpdateAccessoryView>
+private final class PillAccessoryContainer: NSStackView {
+    private let pill: NonDraggableHostingView<TerminalWindow.PillAccessoryView>
     private var stateObserver: AnyCancellable?
     private let onWidthChange: () -> Void
 
-    init(model: UpdateViewModel, trailingInset: CGFloat, onWidthChange: @escaping () -> Void) {
+    init(center: PillCenter, trailingInset: CGFloat, onWidthChange: @escaping () -> Void) {
         self.onWidthChange = onWidthChange
-        pill = NonDraggableHostingView(rootView: TerminalWindow.UpdateAccessoryView(model: model, trailingInset: trailingInset))
+        pill = NonDraggableHostingView(rootView: TerminalWindow.PillAccessoryView(center: center, trailingInset: trailingInset))
         super.init(frame: NSRect(x: 0, y: 0, width: 0, height: SidebarTitlebarAccessory.rowHeight))
         // AppKit stretches this native container to its titlebar row. A hosting
         // view used directly would retain its short height at the row's bottom.
@@ -875,7 +871,7 @@ private final class UpdateAccessoryContainer: NSStackView {
         alignment = .centerY
         spacing = 0
         addArrangedSubview(pill)
-        stateObserver = model.$state.sink { [weak self] _ in
+        stateObserver = center.$entries.sink { [weak self] _ in
             // @Published fires before the value changes. Let SwiftUI consume the
             // new state before measuring; resize width only, never AppKit's row height.
             DispatchQueue.main.async { [weak self] in self?.syncWidth() }
@@ -936,14 +932,14 @@ extension TerminalWindow {
         }
     }
 
-    /// A pill-shaped button that displays update status and provides access to update actions.
-    struct UpdateAccessoryView: View {
-        @ObservedObject var model: UpdateViewModel
+    /// Shows the current pill in the titlebar.
+    struct PillAccessoryView: View {
+        @ObservedObject var center: PillCenter
         let trailingInset: CGFloat
 
         var body: some View {
-            UpdatePill(model: model)
-                .padding(.trailing, model.state.isHidden ? 0 : trailingInset)
+            PillHost(center: center)
+                .padding(.trailing, center.entries.isEmpty ? 0 : trailingInset)
         }
     }
 

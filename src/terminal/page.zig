@@ -909,6 +909,67 @@ pub const Page = struct {
         x_start: usize,
         x_end_req: usize,
     ) CloneFromError!void {
+        return self.clonePartialRowFromMode(
+            .strict,
+            other,
+            dst_row,
+            src_row,
+            x_start,
+            x_end_req,
+        );
+    }
+
+    /// Like clonePartialRowFrom, but it always succeeds.
+    ///
+    /// If this page has no room for a cell's grapheme, hyperlink, or
+    /// style, that one item is left out. The cell keeps its base
+    /// character and everything else that fits.
+    ///
+    /// Use this only when the page can't be given more room and you
+    /// can't return an error. Try the exact copy first:
+    ///
+    /// ```zig
+    /// page.clonePartialRowFrom(src, dst_row, src_row, 0, cols) catch {
+    ///     // Growing and splitting the page have both failed.
+    ///     page.clonePartialRowFromLossy(src, dst_row, src_row, 0, cols);
+    /// };
+    /// ```
+    ///
+    /// The source must be a different page.
+    pub fn clonePartialRowFromLossy(
+        self: *Page,
+        other: *const Page,
+        dst_row: *Row,
+        src_row: *const Row,
+        x_start: usize,
+        x_end_req: usize,
+    ) void {
+        assert(other != self);
+        self.clonePartialRowFromMode(
+            .lossy,
+            other,
+            dst_row,
+            src_row,
+            x_start,
+            x_end_req,
+        ) catch unreachable;
+    }
+
+    /// The shared body of clonePartialRowFrom and clonePartialRowFromLossy.
+    ///
+    /// The mode decides what happens when an item doesn't fit in this
+    /// page. `.strict` stops and returns the error that says which
+    /// capacity to grow. `.lossy` leaves the item out and continues,
+    /// so it never returns an error.
+    fn clonePartialRowFromMode(
+        self: *Page,
+        comptime mode: enum { strict, lossy },
+        other: *const Page,
+        dst_row: *Row,
+        src_row: *const Row,
+        x_start: usize,
+        x_end_req: usize,
+    ) CloneFromError!void {
         // This whole operation breaks integrity until the end.
         self.pauseIntegrityChecks(true);
         defer {
@@ -942,6 +1003,16 @@ pub const Page = struct {
                 // Empty only if both the copied and kept parts were.
                 copy.blank = dst_row.blank and src_row.blank;
                 copy.dirty |= dst_row.dirty;
+
+                // The kept part may have placeholders. Like styled, this
+                // may overestimate, which only costs the renderer a scan.
+                copy.kitty_virtual_placeholder = dst_row.kitty_virtual_placeholder or
+                    src_row.kitty_virtual_placeholder;
+
+                // Both parts may have prompt cells.
+                copy.semantic_prompt = dst_row.semantic_prompt.combine(
+                    src_row.semantic_prompt,
+                );
             }
 
             // Our cell offset remains the same
@@ -973,7 +1044,8 @@ pub const Page = struct {
 
                 // Reset any managed memory markers on the cell so that we don't
                 // hit an integrity check if we have to return an error because
-                // the page can't fit the new memory.
+                // the page can't fit the new memory. In lossy mode, this is
+                // also what the cell keeps for an item that doesn't fit.
                 dst_cell.hyperlink = false;
                 dst_cell.style_id = stylepkg.default_id;
                 if (dst_cell.content_tag == .codepoint_grapheme) {
@@ -986,7 +1058,9 @@ pub const Page = struct {
 
                     // Safe to use setGraphemes because we cleared all
                     // managed memory for our destination cell range.
-                    try self.setGraphemes(dst_row, dst_cell, cps);
+                    self.setGraphemes(dst_row, dst_cell, cps) catch |e| {
+                        if (mode == .strict) return e;
+                    };
                 }
                 if (src_cell.hyperlink) hyperlink: {
                     const id = other.lookupHyperlink(src_cell).?;
@@ -1005,6 +1079,7 @@ pub const Page = struct {
                     // a hyperlink then we have to return an error.
                     if (self.hyperlinkCount() >= self.hyperlinkCapacity()) {
                         // The hyperlink map capacity needs to be increased.
+                        if (mode == .lossy) break :hyperlink;
                         return error.HyperlinkMapOutOfMemory;
                     }
 
@@ -1029,6 +1104,7 @@ pub const Page = struct {
                         const dst_link = other_link.dupe(other, self) catch |e| {
                             comptime assert(@TypeOf(e) == error{OutOfMemory});
                             // The string alloc capacity needs to be increased.
+                            if (mode == .lossy) break :hyperlink;
                             return error.StringAllocOutOfMemory;
                         };
 
@@ -1043,12 +1119,18 @@ pub const Page = struct {
                             dst_link,
                             id,
                             .{ .page = self },
-                        ) catch |e| switch (e) {
-                            // The hyperlink set capacity needs to be increased.
-                            error.OutOfMemory => return error.HyperlinkSetOutOfMemory,
+                        ) catch |e| {
+                            // The set didn't take the link, so nothing
+                            // else will free the strings we just copied.
+                            dst_link.free(self);
+                            if (mode == .lossy) break :hyperlink;
+                            switch (e) {
+                                // The hyperlink set capacity needs to be increased.
+                                error.OutOfMemory => return error.HyperlinkSetOutOfMemory,
 
-                            // The hyperlink set needs to be rehashed.
-                            error.NeedsRehash => return error.HyperlinkSetNeedsRehash,
+                                // The hyperlink set needs to be rehashed.
+                                error.NeedsRehash => return error.HyperlinkSetNeedsRehash,
+                            }
                         } orelse id;
                     };
 
@@ -1072,12 +1154,15 @@ pub const Page = struct {
                         self.memory,
                         other_style.*,
                         src_cell.style_id,
-                    ) catch |e| switch (e) {
-                        // The style set capacity needs to be increased.
-                        error.OutOfMemory => return error.StyleSetOutOfMemory,
+                    ) catch |e| {
+                        if (mode == .lossy) break :style;
+                        switch (e) {
+                            // The style set capacity needs to be increased.
+                            error.OutOfMemory => return error.StyleSetOutOfMemory,
 
-                        // The style set needs to be rehashed.
-                        error.NeedsRehash => return error.StyleSetNeedsRehash,
+                            // The style set needs to be rehashed.
+                            error.NeedsRehash => return error.StyleSetNeedsRehash,
+                        }
                     } orelse src_cell.style_id;
                 }
                 if (comptime build_options.kitty_graphics) {
@@ -1154,11 +1239,24 @@ pub const Page = struct {
         // The source cells may have content.
         dst_row.blank = false;
 
-        // If src has no managed memory, this is very fast.
-        if (!src_row.managedMemory()) {
+        // A partial move keeps the destination's other cells, so the row
+        // needs a mark that covers both.
+        dst_row.semantic_prompt = if (len == self.size.cols)
+            src_row.semantic_prompt
+        else
+            dst_row.semantic_prompt.combine(src_row.semantic_prompt);
+
+        // Styles are keyed by ID, so copying a cell keeps its style and
+        // ref count exact. Graphemes and hyperlinks are keyed by cell
+        // offset and have to be moved one cell at a time, and placeholders
+        // have to be found to flag the destination row.
+        if (!src_row.grapheme and
+            !src_row.hyperlink and
+            !src_row.kitty_virtual_placeholder)
+        {
             fastmem.copy(Cell, dst_cells, src_cells);
         } else {
-            // Source has graphemes or hyperlinks...
+            // Source has graphemes, hyperlinks or placeholders...
             for (src_cells, dst_cells) |*src, *dst| {
                 dst.* = src.*;
                 if (src.hasGrapheme()) {
@@ -2353,6 +2451,29 @@ pub const Row = packed struct(u64) {
         /// is found, the last (most historical) prompt continuation line is
         /// considered the prompt.
         prompt_continuation = 2,
+
+        /// Returns the mark for a row that holds cells from rows marked
+        /// `self` and `other`, such as after a partial row move inside
+        /// left and right margins. The order doesn't matter.
+        ///
+        /// ```zig
+        /// dst_row.semantic_prompt = dst_row.semantic_prompt.combine(
+        ///     src_row.semantic_prompt,
+        /// );
+        /// ```
+        ///
+        /// `.prompt` wins over `.prompt_continuation`, which wins over
+        /// `.none`. A wrong start only adds a stop when jumping between
+        /// prompts, but a wrong continuation would skip a prompt.
+        pub fn combine(
+            self: SemanticPrompt,
+            other: SemanticPrompt,
+        ) SemanticPrompt {
+            if (self == .prompt or other == .prompt) return .prompt;
+            if (self == .prompt_continuation or
+                other == .prompt_continuation) return .prompt_continuation;
+            return .none;
+        }
     };
 
     /// The backing integer of this packed struct. Prefer this over
@@ -2642,16 +2763,20 @@ pub const Cell = packed struct(u64) {
     /// Returns true if the cell has no text or styling.
     pub fn isEmpty(self: Cell) bool {
         return switch (self.content_tag) {
-            // Textual cells are empty if they have no text and are narrow.
-            // The "narrow" requirement is because wide spacers are meaningful.
             .codepoint,
             .codepoint_grapheme,
-            => !self.hasText() and self.wide == .narrow,
+            => self.isBlank(),
 
             .bg_color_palette,
             .bg_color_rgb,
             => false,
         };
+    }
+
+    /// Like isEmpty, but a cell with only a background color is blank.
+    /// Wide spacers are meaningful, so they are never blank.
+    pub fn isBlank(self: Cell) bool {
+        return !self.hasText() and self.wide == .narrow;
     }
 
     pub inline fn hasGrapheme(self: Cell) bool {
@@ -4122,6 +4247,212 @@ test "Page cloneRowFrom partial" {
     }
 }
 
+test "Page cloneRowFrom frees the link strings when the hyperlink set is full" {
+    var page = try Page.init(.{
+        .cols = 20,
+        .rows = 1,
+        .hyperlink_bytes = 64 * @sizeOf(hyperlink.Set.Item),
+        .string_bytes = 1024,
+    });
+    defer page.deinit();
+
+    // One link per cell. Every URI is the same length, so each link
+    // uses the same amount of string memory.
+    var uri_buf: [32]u8 = undefined;
+    for (0..page.size.cols) |x| {
+        const uri = try std.fmt.bufPrint(&uri_buf, "https://example.com/{d:0>2}", .{x});
+        const id = try page.insertHyperlink(.{ .id = .{ .implicit = @intCast(x) }, .uri = uri });
+        const rac = page.getRowAndCell(x, 0);
+        rac.cell.* = .init('x');
+        try page.setHyperlink(rac.row, rac.cell, id);
+    }
+    const link_bytes = page.string_alloc.usedBytes(page.memory) / page.size.cols;
+
+    // The destination has room for every string but not for every link.
+    var page2 = try Page.init(.{
+        .cols = 20,
+        .rows = 1,
+        .hyperlink_bytes = 16 * @sizeOf(hyperlink.Set.Item),
+        .string_bytes = 1024,
+    });
+    defer page2.deinit();
+    try testing.expect(page2.hyperlink_set.layout.cap <= page.size.cols);
+    try testing.expectError(error.HyperlinkSetOutOfMemory, page2.cloneRowFrom(
+        &page,
+        page2.getRow(0),
+        page.getRow(0),
+    ));
+
+    // The only strings left are those of the links that fit.
+    try testing.expectEqual(
+        page2.hyperlink_set.count() * link_bytes,
+        page2.string_alloc.usedBytes(page2.memory),
+    );
+}
+
+test "Page clonePartialRowFromLossy drops only what doesn't fit" {
+    // Enough room for the source row below.
+    const roomy: Capacity = .{
+        .cols = 20,
+        .rows = 1,
+        .styles = 64,
+        .hyperlink_bytes = 64 * @sizeOf(hyperlink.Set.Item),
+        .hyperlink_cells = 64,
+        .string_bytes = 8192,
+        .grapheme_bytes = 64 * grapheme_chunk,
+    };
+    var page = try Page.init(roomy);
+    defer page.deinit();
+
+    // Every cell has its own style, hyperlink, and grapheme.
+    var uri_buf: [256]u8 = undefined;
+    for (0..page.size.cols) |x| {
+        const rac = page.getRowAndCell(x, 0);
+        rac.cell.* = .init(@intCast('A' + x));
+        rac.cell.style_id = try page.styles.add(page.memory, .{
+            .fg_color = .palette(@intCast(x)),
+        });
+        rac.row.styled = true;
+        const uri = try std.fmt.bufPrint(&uri_buf, "https://example.com/{d:0>200}", .{x});
+        const id = try page.insertHyperlink(.{ .id = .{ .implicit = @intCast(x) }, .uri = uri });
+        try page.setHyperlink(rac.row, rac.cell, id);
+        try page.appendGrapheme(rac.row, rac.cell, 0x0301);
+    }
+    try page.verifyIntegrity(testing.allocator);
+
+    // Each destination is `roomy` with one capacity made too small.
+    const Kind = enum { style, hyperlink, grapheme };
+    const Case = struct {
+        cap: Capacity,
+
+        // The error an exact copy fails with.
+        err: Page.CloneFromError,
+
+        // The kind of item that the small capacity runs out of.
+        short: Kind,
+    };
+    for ([_]Case{
+        .{
+            .cap = cap: {
+                var cap = roomy;
+                cap.styles = 8;
+                break :cap cap;
+            },
+            .err = error.StyleSetOutOfMemory,
+            .short = .style,
+        },
+        .{
+            .cap = cap: {
+                var cap = roomy;
+                cap.hyperlink_bytes = 16 * @sizeOf(hyperlink.Set.Item);
+                break :cap cap;
+            },
+            .err = error.HyperlinkSetOutOfMemory,
+            .short = .hyperlink,
+        },
+        .{
+            .cap = cap: {
+                var cap = roomy;
+                cap.hyperlink_cells = 8;
+                break :cap cap;
+            },
+            .err = error.HyperlinkMapOutOfMemory,
+            .short = .hyperlink,
+        },
+        .{
+            .cap = cap: {
+                var cap = roomy;
+                cap.string_bytes = 1024;
+                break :cap cap;
+            },
+            .err = error.StringAllocOutOfMemory,
+            .short = .hyperlink,
+        },
+        .{
+            .cap = cap: {
+                var cap = roomy;
+                cap.grapheme_bytes = 8 * grapheme_chunk;
+                break :cap cap;
+            },
+            .err = error.GraphemeMapOutOfMemory,
+            .short = .grapheme,
+        },
+    }) |case| {
+        // An exact copy fails. It gets its own page because a failed
+        // copy uses up some of the room.
+        {
+            var strict = try Page.init(case.cap);
+            defer strict.deinit();
+            try testing.expectError(case.err, strict.cloneRowFrom(
+                &page,
+                strict.getRow(0),
+                page.getRow(0),
+            ));
+        }
+
+        var page2 = try Page.init(case.cap);
+        defer page2.deinit();
+        page2.clonePartialRowFromLossy(
+            &page,
+            page2.getRow(0),
+            page.getRow(0),
+            0,
+            page.size.cols,
+        );
+        try page2.verifyIntegrity(testing.allocator);
+
+        // Every cell keeps its text. Count the styles, links, and
+        // graphemes that were kept, and check they match the source.
+        var kept: std.EnumArray(Kind, usize) = .initFill(0);
+        for (0..page.size.cols) |x| {
+            const src = page.getRowAndCell(x, 0).cell;
+            const dst = page2.getRowAndCell(x, 0).cell;
+            try testing.expectEqual(src.content.codepoint.data, dst.content.codepoint.data);
+
+            if (dst.style_id != stylepkg.default_id) {
+                kept.getPtr(.style).* += 1;
+                try testing.expect(page.styles.get(page.memory, src.style_id).eql(
+                    page2.styles.get(page2.memory, dst.style_id).*,
+                ));
+            }
+            if (dst.hyperlink) {
+                kept.getPtr(.hyperlink).* += 1;
+                const src_link = page.hyperlink_set.get(page.memory, page.lookupHyperlink(src).?);
+                const dst_link = page2.hyperlink_set.get(page2.memory, page2.lookupHyperlink(dst).?);
+                try testing.expectEqualStrings(
+                    src_link.uri.slice(page.memory),
+                    dst_link.uri.slice(page2.memory),
+                );
+            }
+            if (dst.hasGrapheme()) {
+                kept.getPtr(.grapheme).* += 1;
+                try testing.expectEqualSlices(
+                    u21,
+                    page.lookupGrapheme(src).?,
+                    page2.lookupGrapheme(dst).?,
+                );
+            }
+        }
+
+        // Only the kind that ran out lost anything, and it kept
+        // what fit.
+        for (std.enums.values(Kind)) |kind| {
+            const n = kept.get(kind);
+            if (kind == case.short) {
+                try testing.expect(n > 0 and n < page.size.cols);
+            } else {
+                try testing.expectEqual(@as(usize, page.size.cols), n);
+            }
+        }
+
+        // The only strings left are those of the links that were kept.
+        try testing.expectEqual(
+            kept.get(.hyperlink) * (page.string_alloc.usedBytes(page.memory) / page.size.cols),
+            page2.string_alloc.usedBytes(page2.memory),
+        );
+    }
+}
+
 test "Page cloneRowFrom partial grapheme in non-copied source region" {
     var page = try Page.init(.{
         .cols = 10,
@@ -4403,6 +4734,81 @@ test "Page moveCells text-only" {
             rac.cell.content.codepoint.data,
         );
     }
+}
+
+test "Page moveCells styled" {
+    var page = try Page.init(.{
+        .cols = 10,
+        .rows = 10,
+        .styles = 8,
+    });
+    defer page.deinit();
+
+    const id = try page.styles.add(page.memory, .{ .flags = .{
+        .bold = true,
+    } });
+
+    // Write
+    for (0..page.size.cols) |x| {
+        const rac = page.getRowAndCell(x, 0);
+        rac.row.styled = true;
+        rac.cell.* = .{
+            .content_tag = .codepoint,
+            .content = .{ .codepoint = .{ .data = @intCast(x + 1) } },
+            .style_id = id,
+        };
+        page.styles.use(page.memory, id);
+    }
+
+    // The original style add would have incremented the
+    // ref count too, so release it to balance that out.
+    page.styles.release(page.memory, id);
+    const original_refs = page.styles.refCount(page.memory, id);
+
+    // Move the middle of the row, like a scroll within left and
+    // right margins does.
+    const src = page.getRow(0);
+    const dst = page.getRow(1);
+    page.moveCells(src, 2, dst, 2, 6);
+
+    // The moved cells keep their style and the references move with them.
+    try testing.expect(dst.styled);
+    try testing.expect(src.styled);
+    try testing.expectEqual(original_refs, page.styles.refCount(page.memory, id));
+    for (0..page.size.cols) |x| {
+        const moved = x >= 2 and x < 8;
+        const src_cell = page.getRowAndCell(x, 0).cell;
+        const dst_cell = page.getRowAndCell(x, 1).cell;
+        const keep = if (moved) dst_cell else src_cell;
+        const empty = if (moved) src_cell else dst_cell;
+        try testing.expectEqual(@as(u21, @intCast(x + 1)), keep.content.codepoint.data);
+        try testing.expectEqual(id, keep.style_id);
+        try testing.expectEqual(@as(u21, 0), empty.content.codepoint.data);
+        try testing.expectEqual(stylepkg.default_id, empty.style_id);
+    }
+    try page.verifyIntegrity(testing.allocator);
+}
+
+test "Page moveCells kitty placeholder" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+
+    var page = try Page.init(.{
+        .cols = 10,
+        .rows = 10,
+        .styles = 8,
+    });
+    defer page.deinit();
+
+    const rac = page.getRowAndCell(3, 0);
+    rac.cell.* = .init(kitty.graphics.unicode.placeholder);
+    rac.row.kitty_virtual_placeholder = true;
+
+    const src = page.getRow(0);
+    const dst = page.getRow(1);
+    page.moveCells(src, 0, dst, 0, page.size.cols);
+
+    try testing.expect(dst.kitty_virtual_placeholder);
+    try testing.expect(!src.kitty_virtual_placeholder);
 }
 
 test "Page moveCells graphemes" {
@@ -4731,6 +5137,123 @@ test "Page cloneRowFrom partial keeps blank only if both parts are blank" {
     src.getRow(2).blank = true;
     try dst.clonePartialRowFrom(&src, dst.getRow(2), src.getRow(2), 2, 8);
     try testing.expect(!dst.getRow(2).blank);
+}
+
+test "Page cloneRowFrom partial keeps kitty placeholder flag" {
+    if (comptime !build_options.kitty_graphics) return error.SkipZigTest;
+
+    var src = try Page.init(.{
+        .cols = 10,
+        .rows = 10,
+        .styles = 8,
+    });
+    defer src.deinit();
+    var dst = try Page.init(.{
+        .cols = 10,
+        .rows = 10,
+        .styles = 8,
+    });
+    defer dst.deinit();
+
+    // A placeholder in the kept part of the destination: the flag stays.
+    {
+        const rac = dst.getRowAndCell(0, 0);
+        rac.cell.* = .init(kitty.graphics.unicode.placeholder);
+        rac.row.kitty_virtual_placeholder = true;
+    }
+    try dst.clonePartialRowFrom(&src, dst.getRow(0), src.getRow(0), 2, 8);
+    try testing.expect(dst.getRow(0).kitty_virtual_placeholder);
+    try testing.expectEqual(
+        kitty.graphics.unicode.placeholder,
+        dst.getRowAndCell(0, 0).cell.codepoint(),
+    );
+
+    // A placeholder in the copied part of the source: the flag is set.
+    {
+        const rac = src.getRowAndCell(4, 1);
+        rac.cell.* = .init(kitty.graphics.unicode.placeholder);
+        rac.row.kitty_virtual_placeholder = true;
+    }
+    try dst.clonePartialRowFrom(&src, dst.getRow(1), src.getRow(1), 2, 8);
+    try testing.expect(dst.getRow(1).kitty_virtual_placeholder);
+
+    // No placeholders on either side: the flag stays clear.
+    try dst.clonePartialRowFrom(&src, dst.getRow(2), src.getRow(2), 2, 8);
+    try testing.expect(!dst.getRow(2).kitty_virtual_placeholder);
+
+    try dst.verifyIntegrity(testing.allocator);
+}
+
+test "Page cloneRowFrom partial combines semantic prompt" {
+    const SP = Row.SemanticPrompt;
+    const cases = [_]struct { dst: SP, src: SP, expected: SP }{
+        .{ .dst = .none, .src = .none, .expected = .none },
+        .{ .dst = .none, .src = .prompt, .expected = .prompt },
+        .{ .dst = .none, .src = .prompt_continuation, .expected = .prompt_continuation },
+        .{ .dst = .prompt, .src = .none, .expected = .prompt },
+        .{ .dst = .prompt, .src = .prompt, .expected = .prompt },
+        .{ .dst = .prompt, .src = .prompt_continuation, .expected = .prompt },
+        .{ .dst = .prompt_continuation, .src = .none, .expected = .prompt_continuation },
+        .{ .dst = .prompt_continuation, .src = .prompt, .expected = .prompt },
+        .{ .dst = .prompt_continuation, .src = .prompt_continuation, .expected = .prompt_continuation },
+    };
+
+    var src = try Page.init(.{
+        .cols = 10,
+        .rows = cases.len,
+        .styles = 8,
+    });
+    defer src.deinit();
+    var dst = try Page.init(.{
+        .cols = 10,
+        .rows = cases.len,
+        .styles = 8,
+    });
+    defer dst.deinit();
+
+    for (cases, 0..) |c, y| {
+        dst.getRow(y).semantic_prompt = c.dst;
+        src.getRow(y).semantic_prompt = c.src;
+        try dst.clonePartialRowFrom(&src, dst.getRow(y), src.getRow(y), 2, 8);
+        try testing.expectEqual(c.expected, dst.getRow(y).semantic_prompt);
+    }
+}
+
+test "Page moveCells combines semantic prompt" {
+    const SP = Row.SemanticPrompt;
+    const cases = [_]struct { dst: SP, src: SP, expected: SP }{
+        .{ .dst = .none, .src = .none, .expected = .none },
+        .{ .dst = .none, .src = .prompt, .expected = .prompt },
+        .{ .dst = .none, .src = .prompt_continuation, .expected = .prompt_continuation },
+        .{ .dst = .prompt, .src = .none, .expected = .prompt },
+        .{ .dst = .prompt, .src = .prompt, .expected = .prompt },
+        .{ .dst = .prompt, .src = .prompt_continuation, .expected = .prompt },
+        .{ .dst = .prompt_continuation, .src = .none, .expected = .prompt_continuation },
+        .{ .dst = .prompt_continuation, .src = .prompt, .expected = .prompt },
+        .{ .dst = .prompt_continuation, .src = .prompt_continuation, .expected = .prompt_continuation },
+    };
+
+    var page = try Page.init(.{
+        .cols = 10,
+        .rows = cases.len * 2,
+        .styles = 8,
+    });
+    defer page.deinit();
+
+    for (cases, 0..) |c, i| {
+        const src = page.getRow(i * 2);
+        const dst = page.getRow(i * 2 + 1);
+        src.semantic_prompt = c.src;
+        dst.semantic_prompt = c.dst;
+        page.moveCells(src, 2, dst, 2, 6);
+        try testing.expectEqual(c.expected, dst.semantic_prompt);
+
+        // A full row move takes the source's mark.
+        src.semantic_prompt = c.src;
+        dst.semantic_prompt = c.dst;
+        page.moveCells(src, 0, dst, 0, page.size.cols);
+        try testing.expectEqual(c.src, dst.semantic_prompt);
+    }
 }
 
 test "Page exactRowCapacity empty rows" {
