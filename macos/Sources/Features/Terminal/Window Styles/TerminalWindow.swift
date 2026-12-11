@@ -23,7 +23,7 @@ class TerminalWindow: NSWindow {
     private let resetZoomAccessory = NSTitlebarAccessoryViewController()
 
     /// Pill (updates and other prompts) in the titlebar
-    private let pillAccessory = NSTitlebarAccessoryViewController()
+    private(set) var pillAccessory = NSTitlebarAccessoryViewController()
 
     private(set) lazy var fileBrowserAccessory = SidebarTitlebarAccessory { [weak self] in
         (self?.windowController as? BaseTerminalController)?.toggleFileBrowser(self)
@@ -176,10 +176,7 @@ class TerminalWindow: NSWindow {
 
             if supportsPillAccessory {
                 pillAccessory.layoutAttribute = .right
-                pillAccessory.view = PillAccessoryContainer(
-                    center: appDelegate.pillCenter,
-                    trailingInset: supportsFileBrowserAccessory ? 0 : SidebarTitlebarAccessory.outerInset
-                ) { [weak self] in self?.refreshTitlebarTabStrip() }
+                pillAccessory.view = makePillAccessoryView(center: appDelegate.pillCenter)
                 addTitlebarAccessoryViewController(pillAccessory)
             }
         }
@@ -201,6 +198,13 @@ class TerminalWindow: NSWindow {
 
         // Get our saved level
         level = UserDefaults.ghostty.value(forKey: Self.defaultLevelKey) as? NSWindow.Level ?? .normal
+    }
+
+    func makePillAccessoryView(center: PillCenter) -> NSView {
+        PillAccessoryContainer(
+            center: center,
+            trailingInset: supportsFileBrowserAccessory ? 0 : SidebarTitlebarAccessory.outerInset
+        ) { [weak self] in self?.refreshTitlebarTabStrip() }
     }
 
     // Both of these must be true for windows without decorations to be able to

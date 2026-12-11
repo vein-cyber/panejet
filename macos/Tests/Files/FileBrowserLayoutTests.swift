@@ -166,7 +166,9 @@ struct FileBrowserLayoutTests {
         }
         defer { window.close() }
         let update = UpdateViewModel()
-        window.updateAccessory.view = window.makeUpdateAccessoryView(model: update)
+        let center = PillCenter()
+        center.bind(.update, to: update.$pill)
+        window.pillAccessory.view = window.makePillAccessoryView(center: center)
         for visible in [true, false, true] {
             update.state = visible ? .notFound(.init(acknowledgement: {})) : .idle
             try await Task.sleep(for: .milliseconds(80))
@@ -175,7 +177,7 @@ struct FileBrowserLayoutTests {
             if visible {
                 try checkTitlebarSpacing(window)
             } else {
-                #expect(window.updateAccessory.view.frame.width <= 1, "Idle updates must not reserve empty titlebar space")
+                #expect(window.pillAccessory.view.frame.width <= 1, "Idle updates must not reserve empty titlebar space")
             }
         }
     }
@@ -219,10 +221,12 @@ struct FileBrowserLayoutTests {
                     .environment(\.colorScheme, .dark))
             // Exercise the real accessory with a visible blue update pill, not
             // only its transparent hosting view (which can hide padding bugs).
-            if window.supportsUpdateAccessory {
+            if window.supportsPillAccessory {
                 let update = UpdateViewModel()
                 update.state = .notFound(.init(acknowledgement: {}))
-                window.updateAccessory.view = window.makeUpdateAccessoryView(model: update)
+                let center = PillCenter()
+                center.bind(.update, to: update.$pill)
+                window.pillAccessory.view = window.makePillAccessoryView(center: center)
             }
             return window
         }
@@ -284,12 +288,12 @@ struct FileBrowserLayoutTests {
         #expect(abs(window.frame.width - frame.maxX - 16) <= 1)
         #expect(frame.height == 24)
         #expect(button.font?.pointSize == 13)
-        guard window.supportsUpdateAccessory else { return }
+        guard window.supportsPillAccessory else { return }
         let pill = try updatePillFrame(window)
         #expect(abs(pill.midY - controls.midY) <= 1,
                 """
                 Update pill \(pill) must align to window controls \(controls);
-                host \(window.updateAccessory.view.frame), safe area \(window.updateAccessory.view.safeAreaInsets),
+                host \(window.pillAccessory.view.frame), safe area \(window.pillAccessory.view.safeAreaInsets),
                 file host \(window.fileBrowserAccessory.view.frame)
                 """)
         #expect(abs(frame.minX - pill.maxX - 12) <= 1,
@@ -300,7 +304,7 @@ struct FileBrowserLayoutTests {
     /// simply because the outer NSHostingView is correctly centered by AppKit.
     private func updatePillFrame(_ window: TerminalWindow) throws -> NSRect {
         let host = try #require(window.contentView?.superview)
-        let update = window.updateAccessory.view
+        let update = window.pillAccessory.view
         let area = host.convert(update.bounds, from: update)
         let bitmap = try #require(host.bitmapImageRepForCachingDisplay(in: host.bounds))
         host.cacheDisplay(in: host.bounds, to: bitmap)
