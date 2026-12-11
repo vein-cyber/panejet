@@ -588,6 +588,39 @@ struct FileBrowserLayoutTests {
         #expect(light.colorScheme == .light)
     }
 
+    @Test(arguments: [800.0, 700.0], [false, true])
+    func sidebarDividersUseThePaneBackground(width: Double, usesWindowGlass: Bool) throws {
+        let appearance = FileBrowserAppearance(
+            color: Color(white: 0.15), opacity: 0.9, usesWindowGlass: usesWindowGlass, forceOpaque: false)
+        let sidebar = Color.clear.modifier(TerminalSidebarStyle())
+        let renderer = ImageRenderer(content: TerminalSidebarsLayout(
+            tabsVisible: true, filesVisible: true, tabsPreference: .constant(192), filesPreference: .constant(280),
+            tabs: sidebar, files: sidebar, terminal: Color(nsColor: appearance.background))
+            .environment(\.terminalSidebarAppearance, appearance)
+            .frame(width: width, height: 40))
+        renderer.scale = 2
+        let bitmap = try NSBitmapImageRep(cgImage: #require(renderer.cgImage))
+        let fitted = TerminalSidebarWidths.fit(tabs: 192, files: 280, in: width)
+        let divider = TerminalSidebarWidths.divider
+        for center in [fitted.tabs + divider / 2, width - fitted.files - divider / 2] {
+            let pixel = Int(center * renderer.scale)
+            let colors = try (pixel - 3...pixel + 3).map { x in
+                try #require(bitmap.colorAt(x: x, y: bitmap.pixelsHigh / 2))
+            }
+            let expectedPaneAlpha = usesWindowGlass ? 0.0 : 0.9
+            for color in [try #require(colors.first), try #require(colors.last)] {
+                #expect(abs(color.alphaComponent - expectedPaneAlpha) <= 0.02)
+            }
+            if usesWindowGlass {
+                // Only the border should contribute alpha above the shared window glass.
+                let peakAlpha = try #require(colors.map(\.alphaComponent).max())
+                #expect((0.10...0.20).contains(peakAlpha))
+            } else {
+                #expect(colors.allSatisfy { $0.alphaComponent >= 0.88 })
+            }
+        }
+    }
+
     /// Render offscreen, without opening or modifying the user's terminal.
     /// These PNGs also make the list/terminal background relationship inspectable.
     @Test(arguments: [false, true]) func sidebarRendersAsPartOfTheTerminal(light: Bool) async throws {
