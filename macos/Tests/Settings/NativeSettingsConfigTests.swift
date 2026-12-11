@@ -283,6 +283,7 @@ struct NativeSettingsConfigTests {
         #expect(defaults["copy-on-select"] == "primary")
         #expect(defaults["font-style"] == "default")
         #expect(defaults["macos-titlebar-style"] == "transparent")
+        #expect(defaults["window-close-tab-focus"] == "right")
         #expect(defaults["scrollback-limit-bytes"] == "50000000")
         #expect(defaults["scrollback-limit-lines"] == "unlimited")
         #expect(defaults["selection-word-chars"]?.hasPrefix(" \t") == true)
@@ -300,6 +301,23 @@ struct NativeSettingsConfigTests {
         let coreKeys = Set(NativeSetting.defaults.keys).union(["quick-terminal-size"])
         let expected = coreKeys.filter { !$0.hasPrefix("gtk-") && !$0.hasPrefix("linux-") && !platformOnly.contains($0) }
         #expect(Set(grouped).union(NativeSettingsConfig.repeatedKeys) == expected)
+    }
+
+    @Test func closeTabFocusSearchFindsTheLocalizedSetting() throws {
+        let key = "window-close-tab-focus"
+        let setting = try #require(NativeSetting.all.first { $0.id == key })
+        #expect(setting.choices.map(\.id) == ["left", "right"])
+        for query in [key, setting.title] {
+            let results = NativeSettingsSection.results(for: .window, query: query, showsAdvanced: true)
+            #expect(results.visible.flatMap { $0.rows.ids } == [key])
+        }
+
+        let url = try #require(Bundle.main.url(forResource: "zh-Hans", withExtension: "lproj"))
+        let chinese = try #require(Bundle(url: url))
+        #expect(String(localized: "Left Tab", bundle: chinese) == "左侧标签页")
+        #expect(String(localized: "Right Tab", bundle: chinese) == "右侧标签页")
+        #expect(String(localized: "Left", bundle: chinese) == "左键")
+        #expect(String(localized: "Right", bundle: chinese) == "右键")
     }
 
     @Test func settingsVisibilityFiltersWithinCategoriesAndSearch() {

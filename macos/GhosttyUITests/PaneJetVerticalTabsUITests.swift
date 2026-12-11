@@ -17,6 +17,93 @@ final class PaneJetVerticalTabsUITests: GhosttyCustomConfigCase {
     }
 
     @MainActor
+    func testUndoCloseTabRestoresOrderInBothLayouts() throws {
+        try updateConfig("""
+        command = /bin/sh
+        shell-integration = none
+        macos-titlebar-style = native
+        window-width = 110
+        window-save-state = never
+        confirm-close-surface = false
+        """)
+        let app = try ghosttyApplication(defaultsSuite: "PaneJet.UndoCloseTab." + UUID().uuidString)
+        app.launchArguments += ["-AppleLanguages", "(en)"]
+        app.launch()
+        defer { app.terminate() }
+
+        let window = app.windows.firstMatch
+        let pane = window.groups["Terminal pane"].firstMatch
+        XCTAssertTrue(pane.waitForExistence(timeout: 5))
+        let titles = ["Alpha", "Beta", "Gamma"]
+        for (index, title) in titles.enumerated() {
+            if index > 0 {
+                pane.typeKey("t", modifierFlags: .command)
+                XCTAssertTrue(window.wait(for: \.tabs.count, toEqual: index + 1, timeout: 5))
+            }
+            pane.typeText("printf '\\033]0;\(title)\\007'" + "\r")
+            XCTAssertTrue(window.wait(for: \.title, toEqual: title, timeout: 5))
+        }
+
+        pane.typeKey("2", modifierFlags: .command)
+        XCTAssertTrue(window.wait(for: \.title, toEqual: "Beta", timeout: 5))
+        pane.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(window.wait(for: \.tabs.count, toEqual: 2, timeout: 5))
+        pane.typeKey("z", modifierFlags: .command)
+        XCTAssertTrue(window.wait(for: \.tabs.count, toEqual: 3, timeout: 5))
+        XCTAssertEqual(window.tabs.allElementsBoundByIndex.map(\.title), titles)
+
+        toggleVerticalTabs(app)
+        let tabs = window.buttons.matching(identifier: "verticalTab")
+        XCTAssertTrue(tabs.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(tabs.allElementsBoundByIndex.map(\.label), titles)
+        pane.typeKey("2", modifierFlags: .command)
+        XCTAssertTrue(window.wait(for: \.title, toEqual: "Beta", timeout: 5))
+    }
+
+    @MainActor
+    func testTranslucentSidebarsMeetTerminalAtBothDividers() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try updateConfig("""
+        command = /bin/sh
+        shell-integration = none
+        macos-titlebar-style = transparent
+        background = #313840
+        background-opacity = 0.70
+        background-blur = false
+        window-width = 110
+        window-height = 25
+        window-save-state = never
+        working-directory = \(home.path)
+        """)
+        let app = try ghosttyApplication(defaultsSuite: "PaneJet.TranslucentSidebars." + UUID().uuidString)
+        app.launchArguments += [
+            "-AppleLanguages", "(en)", "-terminal.tabBarPosition", "left", "-fileBrowser.defaultVisible", "YES",
+        ]
+        app.launchEnvironment["CFFIXED_USER_HOME"] = home.path
+        app.launch()
+        defer { app.terminate() }
+
+        let window = app.windows.firstMatch
+        let pane = window.groups["Terminal pane"].firstMatch
+        XCTAssertTrue(pane.waitForExistence(timeout: 5))
+        checkFileOnRight(window.buttons["fileBrowserPathButton"].firstMatch, terminal: pane)
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: window.screenshot().pngRepresentation))
+        let scale = CGFloat(bitmap.pixelsWide) / window.frame.width
+        let y = Int((pane.frame.maxY - window.frame.minY - 30) * scale)
+        for edge in [pane.frame.minX, pane.frame.maxX] {
+            let x = (edge - window.frame.minX) * scale
+            let left = try XCTUnwrap(bitmap.colorAt(x: Int(x - 6 * scale), y: y)?.usingColorSpace(.sRGB))
+            let right = try XCTUnwrap(bitmap.colorAt(x: Int(x + 6 * scale), y: y)?.usingColorSpace(.sRGB))
+            XCTAssertEqual(left.redComponent, right.redComponent, accuracy: 0.12)
+            XCTAssertEqual(left.greenComponent, right.greenComponent, accuracy: 0.12)
+            XCTAssertEqual(left.blueComponent, right.blueComponent, accuracy: 0.12)
+        }
+        attachScreenshot(window, name: "translucent-sidebar-dividers")
+    }
+
+    @MainActor
     func testSidebarWidthsOpenResizeAndRestore() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
