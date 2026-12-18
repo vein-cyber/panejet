@@ -40,7 +40,7 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         pane.typeText("/bin/sleep 5\r")
         assertVerticalTitle("This Mac:sleep", in: window)
         assertVerticalTitle("This Mac:start", in: window)
-        pane.typeText("cd\r")
+        pane.typeText("cd -- " + quote(fixture.home) + "\r")
         assertVerticalTitle("This Mac:~", in: window)
         openConnections(window)
         let search = window.textFields["sshConnectionSearch"].firstMatch
@@ -176,7 +176,7 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         pane.typeText("/bin/sleep 5\r")
         XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:sleep", timeout: 5))
         XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:start", timeout: 8))
-        pane.typeText("cd\r")
+        pane.typeText("cd -- " + quote(fixture.home) + "\r")
         XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:~", timeout: 8))
         // Bypass the local shell's SSH wrapper to exercise an unintegrated remote shell.
         pane.typeText("/usr/bin/ssh -F " + quote(fixture.config) + " fixture-stage\r")
