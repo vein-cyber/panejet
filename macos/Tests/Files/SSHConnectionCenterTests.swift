@@ -3,6 +3,43 @@ import Testing
 @testable import Ghostty
 
 struct SSHConnectionCenterTests {
+    @MainActor @Test func failedRemotePreparationDoesNotReturnTheLocalSplitConfiguration() throws {
+        let local = Ghostty.SurfaceConfiguration()
+        let connection = SSHFileConnection(host: "fixture")
+        #expect(throws: TerminalSSHContext.InheritanceUnavailable.self) {
+            try TerminalSSHContext.ssh(connection).splitConfiguration(local: local) { _ in nil }
+        }
+        #expect(throws: TerminalSSHContext.InheritanceUnavailable.self) {
+            try TerminalSSHContext.unsupported.splitConfiguration(local: local) { _ in nil }
+        }
+        let config = try TerminalSSHContext.local.splitConfiguration(local: local) { _ in nil }
+        #expect(config != nil)
+    }
+
+    @Test func derivedMasterOverridesPermissiveHostKeyConfiguration() throws {
+        let config = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try "Host fixture\n  StrictHostKeyChecking accept-new\n".write(to: config, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: config) }
+        let connection = try #require(TerminalSSHDetector.connection(arguments: [
+            "/usr/bin/ssh", "-F", config.path, "-oStrictHostKeyChecking=yes", "fixture",
+        ]))
+        let launch = try #require(SSHLaunch())
+        let session = SSHSession(connection: connection, requiresKnownHost: true)
+        let transport = try session.arguments(launch: launch).dropFirst(8)
+        let ssh = Process()
+        ssh.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        ssh.arguments = ["-G"] + transport.filter { $0 != "-N" && $0 != "-f" } + ["--", connection.host]
+        let output = Pipe()
+        ssh.standardOutput = output
+        try ssh.run()
+        let settings = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+        ssh.waitUntilExit()
+        #expect(ssh.terminationStatus == 0)
+        #expect(settings.split(separator: "\n").contains("stricthostkeychecking true") ||
+                settings.split(separator: "\n").contains("stricthostkeychecking yes"))
+        #expect(TerminalSSHDetector.connection(arguments: ["ssh", "-oLocalCommand=anything", "fixture"]) == nil)
+    }
+
     @Test func tabTitlesUseOnlyShortDirectoryAndCommand() throws {
         let local = String(localized: "This Mac")
         #expect(TerminalTabTitle.local(directory: "/Users/example/", command: nil, home: "/Users/example") == "\(local):~")

@@ -40,6 +40,7 @@ struct SSHSession: Sendable {
     var color: TerminalTabColor = .none
     var displayName: String?
     var missingInheritedDirectory = false
+    var requiresKnownHost = false
     var launch: SSHLaunch?
 
     static func validDirectory(_ value: String) -> Bool {
@@ -104,10 +105,11 @@ struct SSHSession: Sendable {
         """#
         // The master handles authentication once and reaps itself if PaneJet
         // goes away without running the launcher cleanup trap.
-        let transportOptions = [
+        var transportOptions = [
             "-N", "-f", "-oRemoteCommand=none", "-oPermitLocalCommand=no", "-oClearAllForwardings=yes",
             "-oControlMaster=yes", "-oControlPersist=15", "-oServerAliveInterval=15", "-oServerAliveCountMax=2",
         ]
+        if requiresKnownHost { transportOptions.append("-oStrictHostKeyChecking=yes") }
         return try ["/bin/sh", "-c", script, "panejet-ssh", launch.exitFile, launch.socket, connection.host, remoteCommand]
             + transportOptions + connection.endpointArguments()
     }
@@ -139,6 +141,7 @@ extension Ghostty.SurfaceView {
     ) -> Ghostty.SurfaceConfiguration? {
         guard !processExited, surfaceModel?.foregroundPID == group else { return nil }
         var session = sshSession ?? SSHSession(connection: connection)
+        session.requiresKnownHost = true
         if let report = surfaceModel?.remoteDirectoryReport, let group,
            UInt64(exactly: group) == report.foregroundGroup {
             session.directory = report.path

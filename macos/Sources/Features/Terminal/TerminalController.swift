@@ -1510,15 +1510,20 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         guard let surface = focusedSurface else { return }
         let group = surface.surfaceModel?.foregroundPID
         let context = surface.sshContext(group: group)
-        if case .ssh(let connection) = context {
+        switch context {
+        case .ssh(let connection):
             var base = Ghostty.SurfaceConfiguration()
             base.context = GHOSTTY_SURFACE_CONTEXT_TAB
-            if let config = surface.inheritedSSHConfiguration(from: base, connection: connection, group: group) {
-                _ = Self.newTab(ghostty, from: window, withBaseConfig: config)
+            guard let config = surface.inheritedSSHConfiguration(from: base, connection: connection, group: group) else {
+                showSSHInheritanceUnavailable()
                 return
             }
+            _ = Self.newTab(ghostty, from: window, withBaseConfig: config)
+        case .local:
+            toggleSSHConnections(sender)
+        case .unsupported:
+            showSSHInheritanceUnavailable()
         }
-        toggleSSHConnections(sender)
     }
 
     @objc func newLocalTab(_ sender: Any?) {
@@ -1561,12 +1566,22 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     ) {
         let group = surface.surfaceModel?.foregroundPID
         let context = surface.sshContext(group: group)
-        if case .ssh(let connection) = context,
-           let config = surface.inheritedSSHConfiguration(from: base, connection: connection, group: group) {
+        do {
+            let config = try context.splitConfiguration(local: base) { connection in
+                surface.inheritedSSHConfiguration(from: base, connection: connection, group: group)
+            }
             _ = create(config)
-            return
+        } catch {
+            showSSHInheritanceUnavailable()
         }
-        _ = create(base)
+    }
+
+    private func showSSHInheritanceUnavailable() {
+        guard let window, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = String(localized: "Could not inherit the SSH connection")
+        alert.informativeText = String(localized: "Check that the SSH session is still active, or use Quick Connect to start a new session.")
+        alert.beginSheetModal(for: window)
     }
 
     @IBAction func closeTab(_ sender: Any?) {

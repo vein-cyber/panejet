@@ -11,6 +11,8 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         let identity: String
         let certificate: String
         let disconnect: String
+        let strictConfig: String
+        let strictKnownHosts: String
     }
 
     @MainActor
@@ -23,6 +25,17 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         XCTAssertTrue(pane.waitForExistence(timeout: 8))
         assertVerticalTitle("This Mac:~", in: window)
         pane.typeText("cd -- " + quote(fixture.start) + "\r")
+        assertVerticalTitle("This Mac:start", in: window)
+        let selectedTab = window.buttons.matching(identifier: "verticalTab")
+            .matching(NSPredicate(format: "selected == YES")).firstMatch
+        selectedTab.doubleClick()
+        let inlineTitle = window.textFields["verticalTabTitleEditor"].firstMatch
+        replaceTitle(inlineTitle, with: "Manual Left")
+        inlineTitle.typeKey(.return, modifierFlags: [])
+        assertVerticalTitle("Manual Left", in: window)
+        selectedTab.doubleClick()
+        replaceTitle(inlineTitle, with: "")
+        inlineTitle.typeKey(.return, modifierFlags: [])
         assertVerticalTitle("This Mac:start", in: window)
         pane.typeText("/bin/sleep 5\r")
         assertVerticalTitle("This Mac:sleep", in: window)
@@ -153,6 +166,13 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:~", timeout: 8))
         pane.typeText("cd -- " + quote(fixture.start) + "\r")
         XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:start", timeout: 8))
+        for title in ["Manual Top", ""] {
+            app.menuBars.menuBarItems["View"].click()
+            app.menuItems["Change Tab Title..."].firstMatch.click()
+            replaceTitle(window.textFields["terminalTabTitleEditor"].firstMatch, with: title)
+            window.buttons["OK"].firstMatch.click()
+            XCTAssertTrue(window.wait(for: \.title, toEqual: title.isEmpty ? "This Mac:start" : title, timeout: 8))
+        }
         pane.typeText("/bin/sleep 5\r")
         XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:sleep", timeout: 5))
         XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:start", timeout: 8))
@@ -200,7 +220,53 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         XCTAssertTrue(app.windows.firstMatch.buttons["sshReconnect"].firstMatch.waitForExistence(timeout: 8))
         count = shellStarts(fixture.localStarts).count
         app.typeKey("d", modifierFlags: .command)
+        let unavailable = app.windows.firstMatch.sheets.firstMatch
+        XCTAssertTrue(unavailable.staticTexts["Could not inherit the SSH connection"].waitForExistence(timeout: 5))
+        XCTAssertEqual(shellStarts(fixture.localStarts).count, count)
+        unavailable.buttons["OK"].firstMatch.click()
+        app.menuBars.menuBarItems["File"].click()
+        app.menuItems["Split Right Locally"].firstMatch.click()
         assertShellStarted(fixture.localStarts, after: count, directory: fixture.home)
+    }
+
+    @MainActor
+    func testDerivedSessionsRejectUnknownKeyDespiteAcceptNewConfig() throws {
+        let fixture = try loadFixture()
+        let app = try launch(fixture, style: "tabs", position: "top")
+        defer { app.terminate() }
+        let knownHosts = URL(fileURLWithPath: fixture.strictKnownHosts)
+        let savedKey = try Data(contentsOf: knownHosts)
+        defer { try? savedKey.write(to: knownHosts) }
+        let window = app.windows.firstMatch
+        let pane = window.groups["Terminal pane"].firstMatch
+        XCTAssertTrue(pane.waitForExistence(timeout: 8))
+        let starts = shellStarts(fixture.remoteStarts).count
+        pane.typeText("ssh -F " + quote(fixture.strictConfig) + " -oStrictHostKeyChecking=yes fixture-stage\r")
+        assertShellStarted(fixture.remoteStarts, after: starts, directory: fixture.home)
+        assertPath(fixture.home, app: app)
+        try Data().write(to: knownHosts)
+        for action in ["New Remote Tab", "Split Down"] {
+            app.menuBars.menuBarItems["File"].click()
+            app.menuItems[action].firstMatch.click()
+            let current = app.windows.firstMatch
+            XCTAssertTrue(current.buttons["sshReconnect"].firstMatch.waitForExistence(timeout: 8))
+            let failure = NSPredicate(format: "value CONTAINS %@", "Host key verification failed")
+            XCTAssertTrue(current.textViews.matching(failure).firstMatch.waitForExistence(timeout: 5))
+            XCTAssertEqual(shellStarts(fixture.remoteStarts).count, starts + 1)
+            XCTAssertTrue(try Data(contentsOf: knownHosts).isEmpty)
+            if action == "New Remote Tab" { app.typeKey("w", modifierFlags: .command) }
+        }
+    }
+
+    @MainActor
+    private func replaceTitle(_ editor: XCUIElement, with title: String) {
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        editor.typeKey("a", modifierFlags: .command)
+        if title.isEmpty {
+            editor.typeKey(.delete, modifierFlags: [])
+        } else {
+            editor.typeText(title)
+        }
     }
 
     @MainActor

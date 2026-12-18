@@ -197,10 +197,17 @@ Host fixture-auth-failure
 Host fixture-password
   User password-fixture
 """)
+    strict_known = root / "strict_known_hosts"
+    strict_known.write_text(known.read_text())
+    strict_config = root / "strict_config"
+    strict_config.write_text(config.read_text().replace(str(known), str(strict_known)).replace(
+        "StrictHostKeyChecking yes", "StrictHostKeyChecking accept-new",
+    ))
     (root / "fixture.json").write_text(json.dumps({
         "config": str(config), "work": str(work), "start": str(start), "home": str(home),
         "remoteStarts": str(remote_starts), "localStarts": str(local_starts),
         "identity": str(cert_key), "certificate": str(selected_certificate), "disconnect": str(disconnect),
+        "strictConfig": str(strict_config), "strictKnownHosts": str(strict_known),
     }))
     print(root / "fixture.json", flush=True)
     while True:

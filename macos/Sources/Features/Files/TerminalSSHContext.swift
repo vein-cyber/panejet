@@ -11,6 +11,23 @@ enum TerminalSSHContext: Equatable, Sendable {
         if case .ssh(let connection) = self { return connection.host }
         return nil
     }
+
+    struct InheritanceUnavailable: Error {}
+
+    func splitConfiguration(
+        local: Ghostty.SurfaceConfiguration?,
+        remote: (SSHFileConnection) -> Ghostty.SurfaceConfiguration?
+    ) throws -> Ghostty.SurfaceConfiguration? {
+        switch self {
+        case .local:
+            return local
+        case .ssh(let connection):
+            if let config = remote(connection) { return config }
+            throw InheritanceUnavailable()
+        case .unsupported:
+            throw InheritanceUnavailable()
+        }
+    }
 }
 
 enum TerminalSSHDetector {
@@ -140,6 +157,8 @@ enum TerminalSSHDetector {
                     let parts = value.split(maxSplits: 1, whereSeparator: { $0 == "=" || $0.isWhitespace })
                     guard parts.count == 2 else { return nil }
                     let key = parts[0].lowercased()
+                    // Derived terminals always require a known host key. The
+                    // source's host-key mode must not override that policy.
                     if SSHFileConnection.inheritedOptions.contains(key) {
                         options.append(String(parts[0]) + "=" + parts[1].trimmingCharacters(in: .whitespaces))
                     } else if !["sendenv", "setenv", "controlmaster", "controlpath", "controlpersist",

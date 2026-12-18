@@ -21,6 +21,7 @@ TEST_RUNNER_PANEJET_SSH_FIXTURE=/private/tmp/panejet-ssh-EXAMPLE/fixture.json \
 The fixture listens on a random loopback port and creates its own SSH host and
 client keys, known-hosts file, and synthetic working directories. Stop it after
 the tests. Retained XCTest attachments show the fixture windows. The tests
-exercise the bundled Zsh directory hook, certificate and password
-authentication, and an authentication failure. Other remote shells and real
-network hosts are outside this fixture's coverage.
+exercise the bundled Zsh directory hook, certificate and password authentication,
+and authentication failure. Inherited SSH connections must reject an unknown host
+key even if the fixture configuration specifies `accept-new`. Other remote shells
+and real network hosts are outside this fixture's coverage.

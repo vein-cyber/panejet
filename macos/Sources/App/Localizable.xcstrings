@@ -31,6 +31,16 @@
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法打开 SSH 连接" } }
       }
     },
+    "Could not inherit the SSH connection": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法继承 SSH 连接" } }
+      }
+    },
+    "Check that the SSH session is still active, or use Quick Connect to start a new session.": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "请确认 SSH 会话仍在运行，或使用快速连接开启新的会话。" } }
+      }
+    },
     "New Remote Tab": {
       "localizations": {
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "新建远程标签页" } }
