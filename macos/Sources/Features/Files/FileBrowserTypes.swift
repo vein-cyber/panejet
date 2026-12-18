@@ -142,35 +142,65 @@ func regularFile(_ path: String) throws -> FileHandle {
     return FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
 }
 
+enum SSHAuthentication: String, CaseIterable, Codable, Sendable {
+    case system, key, password
+
+    var arguments: [String] {
+        switch self {
+        case .system: []
+        case .key: ["-oIdentitiesOnly=yes", "-oPreferredAuthentications=publickey", "-oPubkeyAuthentication=yes"]
+        case .password: [
+            "-oPreferredAuthentications=keyboard-interactive,password",
+            "-oKbdInteractiveAuthentication=yes", "-oPasswordAuthentication=yes", "-oBatchMode=no",
+        ]
+        }
+    }
+}
+
 struct SSHFileConnection: Sendable, Equatable {
     let host: String
     var port: String = ""
     var configFile: String?
     var options: [String] = []
+    var authentication: SSHAuthentication = .system
+    var controlPath: String?
+
+    static func validCredentialPath(_ path: String) -> Bool {
+        path.hasPrefix("/") && path.utf8.count <= 4096 && !path.contains("${") &&
+            !path.unicodeScalars.contains { CharacterSet.controlCharacters.contains($0) }
+    }
 
     /// Only endpoint/authentication options can be inherited from a live SSH
     /// command. No remote command, local command, or security-policy overrides.
     static let inheritedOptions: Set<String> = [
-        "hostname", "user", "port", "identityfile", "identityagent", "identitiesonly",
+        "hostname", "user", "port", "identityfile", "certificatefile", "identityagent", "identitiesonly",
         "proxyjump", "hostkeyalias", "userknownhostsfile", "addressfamily", "bindaddress"
     ]
 
     func arguments() throws -> [String] {
+        // Use a separate, noninteractive SFTP connection with strict host-key checks.
+        try ["-T", "-a", "-x", "-s", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
+             "-oConnectTimeout=15", "-oServerAliveInterval=15", "-oServerAliveCountMax=2",
+             "-oClearAllForwardings=yes", "-oPermitLocalCommand=no", "-oRemoteCommand=none",
+             "-oControlMaster=no", "-oControlPath=" + (controlPath ?? "none")] + endpointArguments() + [host, "sftp"]
+    }
+
+    func endpointArguments() throws -> [String] {
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-@:[]%")
-        guard !host.isEmpty, !host.hasPrefix("-"), !host.hasPrefix("@"),
+        let hostParts = host.split(separator: "@", omittingEmptySubsequences: false)
+        let userCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        guard let address = hostParts.last, !address.isEmpty, !address.hasPrefix("-"),
+              hostParts.count <= 2,
+              hostParts.count == 1 || (!hostParts[0].isEmpty && hostParts[0].unicodeScalars.allSatisfy { userCharacters.contains($0) }),
               host.unicodeScalars.allSatisfy({ allowed.contains($0) }),
               port.isEmpty || (UInt16(port).map { $0 > 0 } ?? false) else {
             throw FileBrowserError.invalidHost
         }
-        // Ignore remote commands/forwarding in a terminal-oriented SSH config. Retain
-        // HostName, User, IdentityFile, IdentityAgent, ProxyJump and other auth settings.
-        var args = ["-T", "-a", "-x", "-s", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes",
-                    "-oConnectTimeout=15", "-oServerAliveInterval=15", "-oServerAliveCountMax=2",
-                    "-oClearAllForwardings=yes", "-oPermitLocalCommand=no", "-oRemoteCommand=none",
-                    "-oControlMaster=no", "-oControlPath=none"]
+        var args = authentication.arguments
         if !port.isEmpty { args += ["-p", port] }
         if let configFile {
-            guard !configFile.contains("\0") else { throw FileBrowserError.invalidHost }
+            guard configFile.hasPrefix("/") || configFile == "none",
+                  !configFile.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { throw FileBrowserError.invalidHost }
             args += ["-F", configFile]
         }
         for option in options {
@@ -179,8 +209,47 @@ struct SSHFileConnection: Sendable, Equatable {
                   !option.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
                 throw FileBrowserError.invalidHost
             }
-            args += ["-o", option]
+            let key = option[..<separator].lowercased()
+            let value = String(option[option.index(after: separator)...])
+            switch key {
+            case "identityfile", "certificatefile":
+                guard Self.validCredentialPath(value) || (key == "identityfile" && (value == "none" ||
+                    (value.hasPrefix("~/") && Self.validCredentialPath(String(value.dropFirst()))))) else {
+                    throw FileBrowserError.invalidHost
+                }
+                let escaped = value.replacingOccurrences(of: "%", with: "%%")
+                    .replacingOccurrences(of: "\\", with: "\\\\")
+                    .replacingOccurrences(of: "\"", with: "\\\"")
+                args += ["-o", "\(key)=\"\(escaped)\""]
+            case "proxyjump":
+                // OpenSSH may expand jump arguments into an implicit shell command.
+                let jumpCharacters = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-@:[],")
+                guard value.split(separator: ",", omittingEmptySubsequences: false).allSatisfy({
+                    !$0.isEmpty && !$0.hasPrefix("-") && $0.utf8.first != 64
+                }), value.unicodeScalars.allSatisfy({ jumpCharacters.contains($0) }) else {
+                    throw FileBrowserError.invalidHost
+                }
+                args += ["-J", value]
+            case "port":
+                guard UInt16(value).map({ $0 > 0 }) == true else { throw FileBrowserError.invalidHost }
+                args += ["-o", option]
+            case "user":
+                guard !value.isEmpty, value.unicodeScalars.allSatisfy({ userCharacters.contains($0) }) else {
+                    throw FileBrowserError.invalidHost
+                }
+                args += ["-l", value]
+            case "hostname", "hostkeyalias":
+                guard !value.isEmpty, !value.hasPrefix("-"),
+                      value.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
+                    throw FileBrowserError.invalidHost
+                }
+                args += ["-o", option]
+            default:
+                guard !value.isEmpty, !value.contains("\""), !value.contains("\\"),
+                      !value.contains("'") else { throw FileBrowserError.invalidHost }
+                args += ["-o", "\(key)=\"\(value)\""]
+            }
         }
-        return args + [host, "sftp"]
+        return args
     }
 }

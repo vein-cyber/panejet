@@ -5,7 +5,7 @@ import Combine
 import GhosttyKit
 
 /// A classic, tabbed terminal experience.
-class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Controller {
+class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Controller, NSPopoverDelegate {
     override var windowNibName: NSNib.Name? {
         let defaultValue = "Terminal"
 
@@ -47,7 +47,46 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     private var tabWindowsHash: Int = 0
 
     private(set) lazy var verticalTabList = VerticalTabListModel()
+    private var sshConnectionsPopover: NSPopover?
+    private var automaticTitle: (surfaceID: UUID, title: String)?
+    private let localHome = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
     @Published private(set) var tabBarPosition = TerminalTabBarPosition.preferred()
+
+    var isLeftSidebarVisible: Bool { tabBarPosition == .left }
+
+    override func surfaceTitle(_ reportedTitle: String, for surface: Ghostty.SurfaceView) -> String {
+        if surface.titleOverride != nil { return reportedTitle }
+        if let automaticTitle, automaticTitle.surfaceID == surface.id { return automaticTitle.title }
+        if let session = surface.sshSession {
+            return TerminalTabTitle.remote(name: session.displayName, host: session.connection.host, report: nil)
+        }
+        return localTabTitle(directory: nil, executable: nil)
+    }
+
+    private func localTabTitle(directory: String?, executable: String?) -> String {
+        ghostty.config.title ?? TerminalTabTitle.local(
+            directory: directory, command: TerminalTabTitle.localCommand(executable: executable), home: localHome)
+    }
+
+    func observeTabTitle(
+        for surface: Ghostty.SurfaceView, context: TerminalSSHContext, report: RemoteDirectoryReport?,
+        foregroundProcess: TerminalTabTitle.ForegroundProcess?
+    ) {
+        guard focusedSurface == nil || focusedSurface === surface else { return }
+        let title: String
+        if case .ssh(let connection) = context {
+            title = TerminalTabTitle.remote(name: surface.sshSession?.displayName, host: connection.host, report: report)
+        } else if let session = surface.sshSession {
+            title = TerminalTabTitle.remote(name: session.displayName, host: session.connection.host, report: nil)
+        } else if foregroundProcess?.executable == "ssh" {
+            title = "SSH"
+        } else {
+            title = localTabTitle(
+                directory: foregroundProcess?.directory ?? surface.pwd, executable: foregroundProcess?.executable)
+        }
+        automaticTitle = (surface.id, title)
+        refreshSurfaceTitle(for: surface)
+    }
     private var hintedWindows: [Weak<TerminalWindow>] = []
 
     /// The initial window presentation is deferred by one runloop turn in a few places so
@@ -449,6 +488,9 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         let controller = TerminalController.init(ghostty, withBaseConfig: baseConfig)
         controller.isBackgroundOpaque = parentController.isBackgroundOpaque
         guard let window = controller.window else { return controller }
+        if let session = baseConfig?.sshSession {
+            (window as? TerminalWindow)?.tabColor = session.color
+        }
 
         // If the parent is miniaturized, then macOS exhibits really strange behaviors
         // so we have to bring it back out.
@@ -485,6 +527,8 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
                 tabCreated = parent.addTabbedWindowSafely(window, ordered: .above)
             }
             if tabCreated {
+                controller.tabBarPosition = parentController.tabBarPosition
+                controller.syncTabBarPosition()
                 // We set the selectedWindow early here because we want the next window
                 // to become first responder as quickly as possible. Usually this is
                 // set while `-[NSWindowController showWindow:]` is called, but we're
@@ -1060,6 +1104,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         let tabIndex: Int?
         weak var tabGroup: NSWindowTabGroup?
         let tabColor: TerminalTabColor
+        let titleOverride: String?
     }
 
     convenience init(_ ghostty: Ghostty.App, with undoState: UndoState) {
@@ -1067,6 +1112,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
 
         // Show the window and restore its frame
         showWindow(nil)
+        titleOverride = undoState.titleOverride
         if let window {
             window.setFrame(undoState.frame, display: true)
             if let terminalWindow = window as? TerminalWindow {
@@ -1126,7 +1172,8 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             focusedSurface: focusedSurface?.id,
             tabIndex: window.tabGroup?.windows.firstIndex(of: window),
             tabGroup: window.tabGroup,
-            tabColor: (window as? TerminalWindow)?.tabColor ?? .none)
+            tabColor: (window as? TerminalWindow)?.tabColor ?? .none,
+            titleOverride: titleOverride)
     }
 
     // MARK: - NSWindowController
@@ -1327,8 +1374,6 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     }
 
     @objc private func syncTabBarPosition() {
-        let position = TerminalTabBarPosition.preferred()
-        if tabBarPosition != position { tabBarPosition = position }
         (window as? TerminalWindow)?.syncNativeTabBarVisibility()
         refreshVerticalTabList()
     }
@@ -1338,11 +1383,21 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     }
 
     @IBAction func toggleVerticalTabs(_ sender: Any?) {
-        let position: TerminalTabBarPosition = TerminalTabBarPosition.preferred() == .left ? .top : .left
+        closeSSHConnections()
+        let position: TerminalTabBarPosition = isLeftSidebarVisible ? .top : .left
         UserDefaults.ghostty.set(position.rawValue, forKey: TerminalTabBarPosition.key)
-        for window in NSApp.windows {
-            (window.windowController as? TerminalController)?.syncTabBarPosition()
+        setTabBarPosition(position)
+    }
+
+    private func setTabBarPosition(_ position: TerminalTabBarPosition) {
+        // AppKit gives each terminal tab its own controller. Keep the tab bar
+        // layout consistent for that group, without touching other windows.
+        let controllers = window?.tabGroup?.windows.compactMap { $0.windowController as? TerminalController } ?? [self]
+        for controller in controllers where controller.tabBarPosition != position {
+            controller.tabBarPosition = position
+            controller.syncTabBarPosition()
         }
+        if position == .top { window?.makeFirstResponder(focusedSurface) }
     }
 
     override func windowDidMove(_ notification: Notification) {
@@ -1395,6 +1450,123 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     @IBAction func newTab(_ sender: Any?) {
         guard let surface = focusedSurface?.surface else { return }
         ghostty.newTab(surface: surface)
+    }
+
+    @objc func toggleSSHConnections(_ sender: Any?) {
+        if sshConnectionsPopover?.isShown == true {
+            closeSSHConnections()
+            return
+        }
+        guard let window = window as? TerminalWindow else { return }
+        let accessory = window.verticalTabsAccessory
+        let button = sender as? NSButton ?? accessory.connectionButton
+        let candidates: [NSButton?] = [button, accessory.button]
+        let anchor = candidates.compactMap { $0 }.first {
+            $0.window === window && !$0.isHiddenOrHasHiddenAncestor
+        }
+        guard let positioningView = anchor ?? window.contentView else { return }
+        let bounds = positioningView.bounds
+        let rect = anchor == nil
+            ? NSRect(x: bounds.minX + 16, y: positioningView.isFlipped ? bounds.minY : bounds.maxY - 1, width: 1, height: 1)
+            : bounds
+
+        let store = SSHConnectionStore.shared
+        let state = SSHConnectionListState()
+        if store.profiles.contains(where: \.favorite) { state.initialFilter = .favorites }
+        let popover = NSPopover()
+        popover.delegate = self
+        popover.behavior = .transient
+        popover.contentSize = NSSize(width: 340, height: 380)
+        popover.contentViewController = NSHostingController(rootView: SSHConnectionCenter(
+            store: store, connect: { [weak self] session in
+                guard let self, self.openSSHSession(session) else { return false }
+                self.closeSSHConnections()
+                return true
+            }, manage: { [weak self] add in
+                self?.closeSSHConnections()
+                SSHConnectionManager.shared.show(from: self, add: add)
+            }, listState: state).frame(width: 340, height: 380))
+        sshConnectionsPopover = popover
+        popover.show(relativeTo: rect, of: positioningView, preferredEdge: positioningView.isFlipped ? .maxY : .minY)
+    }
+
+    func closeSSHConnections() {
+        guard let popover = sshConnectionsPopover else { return }
+        popover.close()
+    }
+
+    func popoverDidShow(_ notification: Notification) {
+        guard let popover = notification.object as? NSPopover, popover === sshConnectionsPopover else { return }
+        (window as? TerminalWindow)?.verticalTabsAccessory.syncConnectionState(isOpen: true)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard let popover = notification.object as? NSPopover, popover === sshConnectionsPopover else { return }
+        sshConnectionsPopover = nil
+        (window as? TerminalWindow)?.verticalTabsAccessory.syncConnectionState(isOpen: false)
+    }
+
+    @objc func newRemoteTab(_ sender: Any?) {
+        guard let surface = focusedSurface else { return }
+        let group = surface.surfaceModel?.foregroundPID
+        let context = surface.sshContext(group: group)
+        if case .ssh(let connection) = context {
+            var base = Ghostty.SurfaceConfiguration()
+            base.context = GHOSTTY_SURFACE_CONTEXT_TAB
+            if let config = surface.inheritedSSHConfiguration(from: base, connection: connection, group: group) {
+                _ = Self.newTab(ghostty, from: window, withBaseConfig: config)
+                return
+            }
+        }
+        toggleSSHConnections(sender)
+    }
+
+    @objc func newLocalTab(_ sender: Any?) {
+        var config = Ghostty.SurfaceConfiguration()
+        config.context = GHOSTTY_SURFACE_CONTEXT_TAB
+        _ = Self.newTab(ghostty, from: window, withBaseConfig: config)
+    }
+
+    @objc func splitRightLocally(_ sender: Any?) { splitLocally(.right) }
+
+    @objc func splitDownLocally(_ sender: Any?) { splitLocally(.down) }
+
+    private func splitLocally(_ direction: SplitTree<Ghostty.SurfaceView>.NewDirection) {
+        guard let focusedSurface else { return }
+        var config = Ghostty.SurfaceConfiguration()
+        config.context = GHOSTTY_SURFACE_CONTEXT_SPLIT
+        newSplit(at: focusedSurface, direction: direction, baseConfig: config)
+    }
+
+    func openSSHSession(_ session: SSHSession) -> Bool {
+        var base = Ghostty.SurfaceConfiguration()
+        base.context = GHOSTTY_SURFACE_CONTEXT_TAB
+        guard let config = session.configuration(from: base) else { return false }
+        return Self.newTab(ghostty, from: window, withBaseConfig: config) != nil
+    }
+
+    func reconnectSSH(_ surface: Ghostty.SurfaceView) {
+        guard surface.processExited, let session = surface.sshSession,
+              let node = surfaceTree.root?.node(view: surface), let app = ghostty.app,
+              let config = session.configuration(from: .init()) else { return }
+        let replacement = Ghostty.SurfaceView(app, baseConfig: config)
+        guard let tree = try? surfaceTree.replacing(node: node, with: .leaf(view: replacement)) else { return }
+        surfaceTree = tree
+        focusSurface(replacement)
+    }
+
+    func withInheritedSSH<Result>(
+        from surface: Ghostty.SurfaceView, base: Ghostty.SurfaceConfiguration?,
+        create: (Ghostty.SurfaceConfiguration?) -> Result
+    ) {
+        let group = surface.surfaceModel?.foregroundPID
+        let context = surface.sshContext(group: group)
+        if case .ssh(let connection) = context,
+           let config = surface.inheritedSSHConfiguration(from: base, connection: connection, group: group) {
+            _ = create(config)
+            return
+        }
+        _ = create(base)
     }
 
     @IBAction func closeTab(_ sender: Any?) {
@@ -1825,7 +1997,11 @@ extension TerminalController {
     override func validateMenuItem(_ item: NSMenuItem) -> Bool {
         switch item.action {
         case #selector(toggleVerticalTabs):
-            item.state = TerminalTabBarPosition.preferred() == .left ? .on : .off
+            item.state = isLeftSidebarVisible ? .on : .off
+            return true
+
+        case #selector(toggleSSHConnections):
+            item.state = sshConnectionsPopover?.isShown == true ? .on : .off
             return true
 
         case #selector(closeTabsOnTheRight):

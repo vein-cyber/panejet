@@ -262,6 +262,8 @@ class AppDelegate: NSObject,
         // PillDebugMenu.install(pillCenter: pillCenter, updateViewModel: updateViewModel)
         #endif
 
+        installSSHMenuItems()
+
         // Register our service provider. This must happen after everything is initialized.
         NSApp.servicesProvider = ServiceProvider()
 
@@ -1095,6 +1097,25 @@ class AppDelegate: NSObject,
             ghostty,
             from: TerminalController.preferredParent?.window
         )
+    }
+
+    private func installSSHMenuItems() {
+        guard let menu = menuNewTab?.menu, let newTab = menuNewTab else { return }
+        let items: [(String, Selector)] = [
+            (String(localized: "New Local Tab"), #selector(TerminalController.newLocalTab(_:))),
+            (String(localized: "New Remote Tab"), #selector(TerminalController.newRemoteTab(_:))),
+            (String(localized: "Split Right Locally"), #selector(TerminalController.splitRightLocally(_:))),
+            (String(localized: "Split Down Locally"), #selector(TerminalController.splitDownLocally(_:))),
+            (String(localized: "Quick Connect…"), #selector(TerminalController.toggleSSHConnections(_:))),
+            (String(localized: "Connection Manager…"), #selector(showSSHConnectionManager(_:))),
+        ]
+        for (offset, (title, action)) in items.enumerated() {
+            menu.insertItem(withTitle: title, action: action, keyEquivalent: "", at: menu.index(of: newTab) + offset + 1)
+        }
+    }
+
+    @MainActor @objc private func showSSHConnectionManager(_ sender: Any?) {
+        SSHConnectionManager.shared.show(from: TerminalController.preferredParent)
     }
 
     @IBAction func closeAllWindows(_ sender: Any?) {

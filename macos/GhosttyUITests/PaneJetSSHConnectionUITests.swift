@@ -1,0 +1,363 @@
+import XCTest
+
+final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
+    private struct Fixture: Decodable {
+        let config: String
+        let work: String
+        let start: String
+        let home: String
+        let remoteStarts: String
+        let localStarts: String
+        let identity: String
+        let certificate: String
+        let disconnect: String
+    }
+
+    @MainActor
+    func testConnectionCenterSplitsTabsReconnectAndFileFollowing() throws {
+        let fixture = try loadFixture()
+        let app = try launch(fixture, style: "native", position: "left", certificateProfile: true)
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        let pane = window.groups["Terminal pane"].firstMatch
+        XCTAssertTrue(pane.waitForExistence(timeout: 8))
+        assertVerticalTitle("This Mac:~", in: window)
+        openConnections(window)
+        let search = window.textFields["sshConnectionSearch"].firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        window.buttons["sshManageConnections"].firstMatch.click()
+        let manager = app.windows["Connection Manager"].firstMatch
+        XCTAssertTrue(manager.waitForExistence(timeout: 5))
+        capture(manager, name: "ssh-manager")
+        let profile = manager.descendants(matching: .any)["sshConnection-config:fixture-cert"].firstMatch
+        XCTAssertTrue(profile.waitForExistence(timeout: 5))
+        let testRow = profile.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        testRow.click()
+        manager.buttons["Edit Connection"].firstMatch.click()
+        let username = manager.textFields["sshProfileUsername"].firstMatch
+        XCTAssertTrue(username.waitForExistence(timeout: 5))
+        XCTAssertEqual(username.value as? String, "cert-fixture")
+        let certificateField = manager.textFields["sshCertificatePath"].firstMatch
+        XCTAssertTrue(certificateField.waitForExistence(timeout: 5))
+        XCTAssertEqual(certificateField.value as? String, fixture.certificate)
+        capture(manager, name: "ssh-credential-editor")
+        manager.buttons["Cancel"].firstMatch.click()
+        XCTAssertTrue(username.waitForNonExistence(timeout: 5))
+        app.menuBars.menuBarItems["File"].click()
+        app.menuItems["Close Window"].firstMatch.click()
+        XCTAssertTrue(manager.waitForNonExistence(timeout: 5))
+        openConnections(window)
+        window.descendants(matching: .any)["sshConnection-config:fixture-cert"].firstMatch
+            .coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).doubleClick()
+        XCTAssertTrue(search.waitForNonExistence(timeout: 5))
+
+        assertPath(fixture.start, app: app)
+        let active = app.windows.firstMatch
+        XCTAssertTrue(active.staticTexts["sshActiveHost"].firstMatch.exists)
+        assertVerticalTitle("Fixture Staging:start", in: active)
+        let remote = active.groups["Terminal pane"].firstMatch
+        remote.click()
+        remote.typeText("cd -- " + quote(fixture.work) + "\r")
+        assertPath(fixture.work, app: app)
+        let workTitle = "Fixture Staging:" + URL(fileURLWithPath: fixture.work).lastPathComponent
+        assertVerticalTitle(workTitle, in: active)
+        remote.typeText(#"printf '\033]0;not-the-tab-title\007'"# + "\r")
+        assertVerticalTitle(workTitle, in: active)
+        remote.typeText("/bin/sleep 5\r")
+        assertVerticalTitle("Fixture Staging:sleep", in: active)
+        capture(active, name: "vertical-ssh-command")
+        assertVerticalTitle(workTitle, in: active)
+        XCTAssertTrue(active.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "remote-only.txt")).firstMatch.exists)
+
+        // The fixture logs the actual startup cwd of each independent SSH shell.
+        var remoteCount = shellStarts(fixture.remoteStarts).count
+        remote.typeKey("d", modifierFlags: .command)
+        assertShellStarted(fixture.remoteStarts, after: remoteCount, directory: fixture.work)
+        assertPath(fixture.work, app: app)
+        remoteCount = shellStarts(fixture.remoteStarts).count
+        app.menuBars.menuBarItems["File"].click()
+        app.menuItems["Split Down"].firstMatch.click()
+        assertShellStarted(fixture.remoteStarts, after: remoteCount, directory: fixture.work)
+        assertPath(fixture.work, app: app)
+        app.typeText("cd -- " + quote(fixture.start) + "\r")
+        assertPath(fixture.start, app: app)
+        assertVerticalTitle("Fixture Staging:start", in: active)
+        app.typeText("false\r")
+        app.typeKey("d", modifierFlags: .control)
+        // Only disposing the exited split reveals the previously focused CWD.
+        assertPath(fixture.work, app: app)
+        XCTAssertFalse(app.windows.firstMatch.buttons["sshReconnect"].firstMatch.exists)
+        remoteCount = shellStarts(fixture.remoteStarts).count
+        app.menuBars.menuBarItems["File"].click()
+        app.menuItems["New Remote Tab"].firstMatch.click()
+        assertShellStarted(fixture.remoteStarts, after: remoteCount, directory: fixture.work)
+        assertPath(fixture.work, app: app)
+        XCTAssertTrue(app.windows.firstMatch.buttons.matching(identifier: "verticalTab").count >= 3)
+
+        let current = app.windows.firstMatch
+        openConnections(current)
+        XCTAssertTrue(current.textFields["sshConnectionSearch"].firstMatch.waitForExistence(timeout: 5))
+        capture(current, name: "ssh-left-popover")
+        openConnections(current)
+        let terminal = current.groups["Terminal pane"].firstMatch
+        XCTAssertTrue(terminal.waitForExistence(timeout: 5))
+        terminal.click()
+        terminal.typeText(": > " + quote(fixture.disconnect) + "\r")
+        let reconnect = current.buttons["sshReconnect"].firstMatch
+        XCTAssertTrue(reconnect.waitForExistence(timeout: 8))
+        assertVerticalTitle("Fixture Staging", in: current)
+        remoteCount = shellStarts(fixture.remoteStarts).count
+        reconnect.click()
+        assertShellStarted(fixture.remoteStarts, after: remoteCount, directory: fixture.work)
+        assertPath(fixture.work, app: app)
+        assertVerticalTitle(workTitle, in: current)
+        let tabs = app.windows.firstMatch.buttons.matching(identifier: "verticalTab")
+        let tabsBefore = tabs.count
+        XCTAssertGreaterThanOrEqual(tabsBefore, 3)
+        app.windows.firstMatch.groups["Terminal pane"].firstMatch.click()
+        app.typeText("exit 255\r")
+        let closed = NSPredicate { _, _ in tabs.count == tabsBefore - 1 }
+        expectation(for: closed, evaluatedWith: nil)
+        waitForExpectations(timeout: 8)
+
+        var localCount = shellStarts(fixture.localStarts).count
+        app.typeKey("t", modifierFlags: .command)
+        assertShellStarted(fixture.localStarts, after: localCount, directory: fixture.home)
+        let local = app.windows.firstMatch
+        XCTAssertTrue(local.staticTexts["sshActiveHost"].firstMatch.waitForNonExistence(timeout: 8))
+        assertPath(fixture.home, app: app)
+        let localPane = local.groups["Terminal pane"].firstMatch
+        localCount = shellStarts(fixture.localStarts).count
+        localPane.typeKey("d", modifierFlags: .command)
+        assertShellStarted(fixture.localStarts, after: localCount, directory: fixture.home)
+        localCount = shellStarts(fixture.localStarts).count
+        app.typeKey("n", modifierFlags: .command)
+        assertShellStarted(fixture.localStarts, after: localCount, directory: fixture.home)
+    }
+
+    @MainActor
+    func testOrdinarySSHAndAuthenticationFailureInTopTabs() throws {
+        let fixture = try loadFixture()
+        let app = try launch(fixture, style: "tabs", position: "top")
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        let pane = window.groups["Terminal pane"].firstMatch
+        XCTAssertTrue(pane.waitForExistence(timeout: 8))
+        XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:~", timeout: 8))
+        pane.typeText("/bin/sleep 5\r")
+        XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:sleep", timeout: 5))
+        XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:~", timeout: 8))
+        // Bypass the local shell's SSH wrapper to exercise an unintegrated remote shell.
+        pane.typeText("/usr/bin/ssh -F " + quote(fixture.config) + " fixture-stage\r")
+        XCTAssertTrue(window.wait(for: \.title, toEqual: "fixture-stage", timeout: 8))
+        pane.typeText("exit\r")
+        XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:~", timeout: 8))
+        pane.typeText("ssh -F " + quote(fixture.config) + " fixture-stage\r")
+        assertPath(fixture.home, app: app)
+        XCTAssertTrue(window.staticTexts["sshActiveHost"].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertTrue(window.wait(for: \.title, toEqual: "fixture-stage:~", timeout: 8))
+        pane.typeText("/bin/sleep 5\r")
+        XCTAssertTrue(window.wait(for: \.title, toEqual: "fixture-stage:sleep", timeout: 5))
+        XCTAssertTrue(window.wait(for: \.title, toEqual: "fixture-stage:~", timeout: 8))
+        app.typeKey("t", modifierFlags: .command)
+        XCTAssertTrue(window.tabs["fixture-stage:~"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(window.tabs["This Mac:~"].firstMatch.waitForExistence(timeout: 5))
+        capture(window, name: "top-ssh-and-local-titles")
+        app.typeKey("w", modifierFlags: .command)
+        XCTAssertTrue(window.wait(for: \.title, toEqual: "fixture-stage:~", timeout: 5))
+        pane.typeText("exit\r")
+        XCTAssertTrue(window.staticTexts["sshActiveHost"].firstMatch.waitForNonExistence(timeout: 8))
+        assertPath(fixture.home, app: app)
+        pane.typeText("ssh -F " + quote(fixture.config) + " fixture-stage\r")
+        XCTAssertTrue(window.staticTexts["sshActiveHost"].firstMatch.waitForExistence(timeout: 8))
+        pane.typeText("cd -- " + quote(fixture.work) + "\r")
+        assertPath(fixture.work, app: app)
+        let remoteCount = shellStarts(fixture.remoteStarts).count
+        pane.typeKey("d", modifierFlags: [.command, .shift])
+        assertShellStarted(fixture.remoteStarts, after: remoteCount, directory: fixture.work)
+        assertPath(fixture.work, app: app)
+        window.buttons["showSSHConnections"].firstMatch.click()
+        let denied = window.descendants(matching: .any)["sshConnection-config:fixture-auth-failure"].firstMatch
+        XCTAssertTrue(denied.waitForExistence(timeout: 5))
+        denied.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).doubleClick()
+        XCTAssertTrue(app.windows.firstMatch.buttons["sshReconnect"].firstMatch.waitForExistence(timeout: 8))
+        capture(app.windows.firstMatch, name: "ssh-top-tabs-auth-failure")
+        var count = shellStarts(fixture.localStarts).count
+        app.typeKey("t", modifierFlags: .command)
+        assertShellStarted(fixture.localStarts, after: count, directory: fixture.home)
+        app.typeKey("2", modifierFlags: .command)
+        XCTAssertTrue(app.windows.firstMatch.buttons["sshReconnect"].firstMatch.waitForExistence(timeout: 8))
+        count = shellStarts(fixture.localStarts).count
+        app.typeKey("d", modifierFlags: .command)
+        assertShellStarted(fixture.localStarts, after: count, directory: fixture.home)
+    }
+
+    @MainActor
+    func testChineseConnectionCenterInCustomTitlebar() throws {
+        let fixture = try loadFixture()
+        let app = try launch(fixture, style: "tabs", position: "left", language: "zh-Hans", lightTheme: true, width: 75)
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        assertVerticalTitle("本机:~", in: window)
+        openConnections(window)
+        XCTAssertEqual(window.buttons["showSSHConnections"].firstMatch.label, "快速连接")
+        XCTAssertTrue(window.textFields["sshConnectionSearch"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(window.buttons["sshManageConnections"].firstMatch.label, "连接管理器…")
+        let profile = window.descendants(matching: .any)["sshConnection-config:fixture-stage"].firstMatch
+        XCTAssertTrue(profile.waitForExistence(timeout: 5))
+        capture(window, name: "ssh-center-zh-Hans")
+        let quickConnect = window.textFields["sshQuickConnect"].firstMatch
+        quickConnect.click()
+        quickConnect.typeText("fixture@fixture-stage")
+        let count = shellStarts(fixture.remoteStarts).count
+        quickConnect.typeKey(.return, modifierFlags: [])
+        assertShellStarted(fixture.remoteStarts, after: count, directory: fixture.home)
+        XCTAssertTrue(quickConnect.waitForNonExistence(timeout: 5))
+        assertVerticalTitle("fixture-stage:~", in: window)
+        capture(window, name: "vertical-zh-Hans-titles")
+    }
+
+    @MainActor
+    private func assertVerticalTitle(_ title: String, in window: XCUIElement, line: UInt = #line) {
+        let tab = window.buttons.matching(identifier: "verticalTab")
+            .matching(NSPredicate(format: "label == %@ AND selected == YES", title)).firstMatch
+        XCTAssertTrue(tab.waitForExistence(timeout: 8), "Expected selected tab \(title), found \(window.title)", line: line)
+    }
+
+    @MainActor
+    private func openConnections(_ window: XCUIElement) {
+        let launcher = window.buttons["showSSHConnections"].firstMatch
+        XCTAssertTrue(launcher.waitForExistence(timeout: 8))
+        launcher.click()
+    }
+
+    @MainActor
+    func testInteractivePasswordAlsoAuthenticatesTheFileSidebar() throws {
+        let fixture = try loadFixture()
+        let app = try launch(fixture, style: "native", position: "left")
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        openConnections(window)
+        window.buttons["sshManageConnections"].firstMatch.click()
+        let manager = app.windows["Connection Manager"].firstMatch
+        let profile = manager.descendants(matching: .any)["sshConnection-config:fixture-password"].firstMatch
+        XCTAssertTrue(profile.waitForExistence(timeout: 8))
+        profile.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).click()
+        manager.buttons["Edit Connection"].firstMatch.click()
+        manager.descendants(matching: .any)["sshAuthenticationMethod"].firstMatch.click()
+        manager.menuItems["Interactive Password"].firstMatch.click()
+        manager.buttons["Save"].firstMatch.click()
+        XCTAssertTrue(manager.buttons["Save"].firstMatch.waitForNonExistence(timeout: 5))
+        app.menuBars.menuBarItems["File"].click()
+        app.menuItems["Close Window"].firstMatch.click()
+        XCTAssertTrue(manager.waitForNonExistence(timeout: 5))
+        openConnections(window)
+        let count = shellStarts(fixture.remoteStarts).count
+        window.descendants(matching: .any)["sshConnection-config:fixture-password"].firstMatch
+            .coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).doubleClick()
+        let pane = app.windows.firstMatch.groups["Terminal pane"].firstMatch
+        XCTAssertTrue(pane.waitForExistence(timeout: 8))
+        let prompt = NSPredicate(format: "value CONTAINS[c] %@", "password:")
+        let terminal = app.windows.firstMatch.textViews.matching(prompt).firstMatch
+        XCTAssertTrue(terminal.waitForExistence(timeout: 8))
+        let localCount = shellStarts(fixture.localStarts).count
+        app.typeKey("t", modifierFlags: .command)
+        assertShellStarted(fixture.localStarts, after: localCount, directory: fixture.home)
+        app.typeKey("2", modifierFlags: .command)
+        XCTAssertTrue(terminal.waitForExistence(timeout: 8))
+        app.typeText("synthetic-ssh-password\r")
+        assertShellStarted(fixture.remoteStarts, after: count, directory: fixture.home)
+        app.typeText("cd -- " + quote(fixture.work) + "\r")
+        assertPath(fixture.work, app: app)
+        XCTAssertFalse(app.windows.firstMatch.buttons["sshReconnect"].firstMatch.exists)
+    }
+
+    private func loadFixture() throws -> Fixture {
+        guard let path = ProcessInfo.processInfo.environment["PANEJET_SSH_FIXTURE"] else {
+            throw XCTSkip("A loopback SSH fixture must be running.")
+        }
+        return try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: URL(fileURLWithPath: path)))
+    }
+
+    @MainActor
+    private func launch(
+        _ fixture: Fixture, style: String, position: String, language: String = "en",
+        lightTheme: Bool = false, certificateProfile: Bool = false, width: Int = 130
+    ) throws -> XCUIApplication {
+        try updateConfig("""
+        command = /bin/zsh
+        shell-integration = zsh
+        macos-titlebar-style = \(style)
+        working-directory = \(fixture.home)
+        window-width = \(width)
+        window-height = 29
+        window-save-state = never
+        confirm-close-surface = false
+        keybind = super+d=new_split:right
+        keybind = super+shift+d=new_split:down
+        """ + (lightTheme ? "\ntheme = GitHub Light Default\n" : ""))
+        let suite = "PaneJet.SSH.UITests." + UUID().uuidString
+        let app = try ghosttyApplication(defaultsSuite: suite)
+        if certificateProfile {
+            let profile: [String: Any] = [
+                "id": "config:fixture-cert", "isDiscovered": true, "host": "fixture-cert",
+                "name": "Fixture Staging", "port": "", "username": "cert-fixture",
+                "group": "Validation", "directory": fixture.start, "color": 5, "favorite": true,
+                "authentication": "key", "identityFile": fixture.identity, "certificateFile": fixture.certificate,
+            ]
+            let data = try JSONSerialization.data(withJSONObject: [profile])
+            app.launchEnvironment["PANEJET_UI_TEST_SSH_PROFILES"] = try XCTUnwrap(String(bytes: data, encoding: .utf8))
+        }
+        app.launchArguments += [
+            "-AppleLanguages", "(\(language))", "-terminal.tabBarPosition", position, "-fileBrowser.defaultVisible", "YES",
+        ]
+        app.launchEnvironment["CFFIXED_USER_HOME"] = fixture.home
+        app.launchEnvironment["ZDOTDIR"] = fixture.home
+        app.launchEnvironment["PANEJET_FIXTURE_LOCAL"] = "1"
+        app.launchEnvironment["PANEJET_UI_TEST_SSH_CONFIG"] = fixture.config
+        app.launch()
+        return app
+    }
+
+    @MainActor
+    private func assertPath(_ path: String, app: XCUIApplication, file: StaticString = #filePath, line: UInt = #line) {
+        let folder = app.windows.firstMatch.buttons["fileBrowserPathButton"].firstMatch
+        let expected = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+        let predicate = NSPredicate { value, _ in
+            guard let element = value as? XCUIElement, let actual = element.value as? String,
+                  actual.hasPrefix("/") else { return false }
+            return URL(fileURLWithPath: actual).resolvingSymlinksInPath() == expected
+        }
+        let waiter = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: folder)], timeout: 10)
+        XCTAssertEqual(waiter, .completed, "Expected \(path), found \(folder.value ?? "<none>")", file: file, line: line)
+    }
+
+    private func shellStarts(_ log: String) -> [String] {
+        ((try? String(contentsOfFile: log, encoding: .utf8)) ?? "").split(separator: "\n").map(String.init)
+    }
+
+    private func assertShellStarted(
+        _ log: String, after previousCount: Int, directory: String, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let expected = URL(fileURLWithPath: directory).resolvingSymlinksInPath()
+        let predicate = NSPredicate { _, _ in
+            guard let actual = self.shellStarts(log).dropFirst(previousCount).first else { return false }
+            return URL(fileURLWithPath: actual).resolvingSymlinksInPath() == expected
+        }
+        let waiter = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: nil)], timeout: 10)
+        XCTAssertEqual(waiter, .completed, "Expected a shell starting in \(directory). Log: \(shellStarts(log))",
+                       file: file, line: line)
+    }
+
+    private func quote(_ path: String) -> String {
+        "'" + path.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    @MainActor
+    private func capture(_ window: XCUIElement, name: String) {
+        let attachment = XCTAttachment(screenshot: window.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+}

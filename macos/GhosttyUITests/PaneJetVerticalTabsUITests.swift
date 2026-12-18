@@ -40,7 +40,7 @@ final class PaneJetVerticalTabsUITests: GhosttyCustomConfigCase {
                 pane.typeKey("t", modifierFlags: .command)
                 XCTAssertTrue(window.wait(for: \.tabs.count, toEqual: index + 1, timeout: 5))
             }
-            pane.typeText("printf '\\033]0;\(title)\\007'" + "\r")
+            renameFocusedTab(title, app: app, window: window)
             XCTAssertTrue(window.wait(for: \.title, toEqual: title, timeout: 5))
         }
 
@@ -420,9 +420,17 @@ final class PaneJetVerticalTabsUITests: GhosttyCustomConfigCase {
 
     @MainActor
     func testLongTabTitlesInBothPositions() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let short = home.appendingPathComponent("Short")
+        let long = home.appendingPathComponent("START99-an-exceptionally-long-project-directory-FINISH99")
+        try FileManager.default.createDirectory(at: short, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: long, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
         try updateConfig("""
         command = /bin/sh
         shell-integration = none
+        working-directory = \(short.path)
+        tab-inherit-working-directory = false
         macos-titlebar-style = native
         window-width = 75
         window-height = 25
@@ -432,20 +440,21 @@ final class PaneJetVerticalTabsUITests: GhosttyCustomConfigCase {
         """)
         let app = try ghosttyApplication(defaultsSuite: "PaneJet.TabTitles." + UUID().uuidString)
         app.launchArguments += ["-AppleLanguages", "(en)"]
+        app.launchEnvironment["CFFIXED_USER_HOME"] = home.path
         app.launch()
         defer { app.terminate() }
 
         let window = app.windows.firstMatch
         let pane = window.groups["Terminal pane"].firstMatch
-        let longTitle = "START99-user@longhostname:/workspace/projects/long-terminal-directory/FINISH99"
+        let longTitle = "This Mac:" + long.lastPathComponent
+        let shortTitle = "This Mac:Short"
         XCTAssertTrue(pane.waitForExistence(timeout: 5))
-        pane.typeText("printf '\\033]0;\(longTitle)\\007'\r")
+        pane.typeText("cd -- '\(long.path)'\r")
         XCTAssertTrue(window.wait(for: \.title, toEqual: longTitle, timeout: 5))
         pane.typeKey("t", modifierFlags: .command)
         XCTAssertTrue(window.wait(for: \.tabs.count, toEqual: 2, timeout: 5))
-        pane.typeText(#"printf '\033]0;Short\007'"# + "\r")
-        XCTAssertTrue(window.wait(for: \.title, toEqual: "Short", timeout: 5))
-        XCTAssertEqual(window.tabs.allElementsBoundByIndex.map(\.title), [longTitle, "Short"])
+        XCTAssertTrue(window.wait(for: \.title, toEqual: shortTitle, timeout: 5))
+        XCTAssertEqual(window.tabs.allElementsBoundByIndex.map(\.title), [longTitle, shortTitle])
 
         window.tabs.firstMatch.hover()
         RunLoop.current.run(until: Date().addingTimeInterval(2))
@@ -457,7 +466,7 @@ final class PaneJetVerticalTabsUITests: GhosttyCustomConfigCase {
         window.buttons["verticalTabsToggle"].firstMatch.click()
         let rows = window.buttons.matching(identifier: "verticalTab")
         XCTAssertTrue(rows.firstMatch.waitForExistence(timeout: 5))
-        XCTAssertEqual(rows.allElementsBoundByIndex.map(\.label), [longTitle, "Short"])
+        XCTAssertEqual(rows.allElementsBoundByIndex.map(\.label), [longTitle, shortTitle])
         rows.firstMatch.hover()
         RunLoop.current.run(until: Date().addingTimeInterval(2))
         try attachTabTitleScreenshot(window, name: "vertical-long-tab-title")
@@ -640,7 +649,7 @@ final class PaneJetVerticalTabsUITests: GhosttyCustomConfigCase {
         let window = app.windows.firstMatch
         let pane = window.groups["Terminal pane"].firstMatch
         XCTAssertTrue(pane.waitForExistence(timeout: 5))
-        pane.typeText(#"printf '\033]0;Alpha\007'"# + "\r")
+        renameFocusedTab("Alpha", app: app, window: window)
         XCTAssertTrue(window.wait(for: \.title, toEqual: "Alpha", timeout: 5))
         pane.typeKey("t", modifierFlags: .command)
         XCTAssertTrue(window.wait(for: \.tabs.count, toEqual: 2, timeout: 5))
@@ -665,6 +674,35 @@ final class PaneJetVerticalTabsUITests: GhosttyCustomConfigCase {
             XCTAssertFalse(hint.waitForExistence(timeout: 0.65))
             app.activate()
         }
+    }
+
+    @MainActor
+    private func renameFocusedTab(_ title: String, app: XCUIApplication, window: XCUIElement) {
+        let hasTabs = window.tabs.count > 1
+        let toggle = window.buttons["verticalTabsToggle"].firstMatch
+        let editor: XCUIElement
+        if hasTabs {
+            toggle.click()
+            let selected = window.buttons.matching(identifier: "verticalTab")
+                .matching(NSPredicate(format: "selected == YES")).firstMatch
+            XCTAssertTrue(selected.waitForExistence(timeout: 5))
+            selected.doubleClick()
+            editor = window.textFields["verticalTabTitleEditor"].firstMatch
+        } else {
+            app.menuBars.menuBarItems["View"].click()
+            app.menuItems["Change Tab Title..."].firstMatch.click()
+            editor = window.textFields["terminalTabTitleEditor"].firstMatch
+        }
+        XCTAssertTrue(editor.waitForExistence(timeout: 5))
+        editor.typeKey("a", modifierFlags: .command)
+        editor.typeText(title)
+        if hasTabs {
+            editor.typeKey(.return, modifierFlags: [])
+        } else {
+            window.buttons["OK"].firstMatch.click()
+        }
+        XCTAssertTrue(editor.waitForNonExistence(timeout: 5))
+        if hasTabs { toggle.click() }
     }
 
     @MainActor
@@ -724,7 +762,7 @@ final class PaneJetVerticalTabsUITests: GhosttyCustomConfigCase {
         let window = app.windows.firstMatch
         let pane = window.groups["Terminal pane"].firstMatch
         XCTAssertTrue(pane.waitForExistence(timeout: 5))
-        pane.typeText(#"printf '\033]0;Alpha\007'"# + "\r")
+        renameFocusedTab("Alpha", app: app, window: window)
         XCTAssertTrue(window.wait(for: \.title, toEqual: "Alpha", timeout: 5))
         pane.typeKey("t", modifierFlags: .command)
         XCTAssertTrue(window.wait(for: \.tabs.count, toEqual: 2, timeout: 5))
@@ -737,21 +775,21 @@ final class PaneJetVerticalTabsUITests: GhosttyCustomConfigCase {
         let fileButton = window.buttons["fileBrowserToggle"].firstMatch
         let tabsButton = window.buttons["verticalTabsToggle"].firstMatch
         XCTAssertEqual(fileButton.label, "File Browser")
-        XCTAssertEqual(tabsButton.label, "Move tabs to the left")
+        XCTAssertEqual(tabsButton.label, "Show Left Sidebar")
         XCTAssertLessThan(window.buttons["_XCUI:FullScreenWindow"].frame.maxX, tabsButton.frame.minX)
         XCTAssertLessThan(tabsButton.frame.maxX, window.tabs.firstMatch.frame.minX)
         XCTAssertFalse(path.exists)
 
         fileButton.click()
         checkFileOnRight(path, terminal: pane)
-        XCTAssertEqual(tabsButton.label, "Move tabs to the left")
+        XCTAssertEqual(tabsButton.label, "Show Left Sidebar")
         XCTAssertEqual(window.frame.maxX - pane.frame.maxX, 349, accuracy: 3)
         let savedRightEdge = pane.frame.maxX
 
         let verticalTabs = window.buttons.matching(identifier: "verticalTab")
         tabsButton.click()
         XCTAssertTrue(verticalTabs.firstMatch.waitForExistence(timeout: 5))
-        XCTAssertEqual(tabsButton.label, "Move tabs to the top")
+        XCTAssertEqual(tabsButton.label, "Hide Left Sidebar")
         XCTAssertEqual(verticalTabs.allElementsBoundByIndex.map(\.label), topOrder)
         XCTAssertTrue(verticalTabs.element(boundBy: 1).isSelected)
         XCTAssertFalse(window.tabs.firstMatch.isHittable)
@@ -778,7 +816,7 @@ final class PaneJetVerticalTabsUITests: GhosttyCustomConfigCase {
         XCTAssertTrue(path.waitForNonExistence(timeout: 5))
         toggleVerticalTabs(app)
         XCTAssertTrue(verticalTabs.firstMatch.waitForExistence(timeout: 5))
-        XCTAssertEqual(tabsButton.label, "Move tabs to the top")
+        XCTAssertEqual(tabsButton.label, "Hide Left Sidebar")
         XCTAssertFalse(path.exists)
         fileButton.click()
         checkFileOnRight(path, terminal: pane)
@@ -827,7 +865,7 @@ final class PaneJetVerticalTabsUITests: GhosttyCustomConfigCase {
     @MainActor
     private func toggleVerticalTabs(_ app: XCUIApplication) {
         app.menuBars.menuBarItems["View"].firstMatch.click()
-        app.menuItems["Vertical Tabs"].firstMatch.click()
+        app.menuItems["Left Sidebar"].firstMatch.click()
     }
 
     @MainActor

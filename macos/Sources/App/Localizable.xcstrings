@@ -1,6 +1,321 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "This Mac": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "本机" } }
+      }
+    },
+    "Quick Connect…": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "快速连接…" } }
+      }
+    },
+    "Quick Connect": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "快速连接" } }
+      }
+    },
+    "Connection Manager…": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "连接管理器…" } }
+      }
+    },
+    "Connection Manager": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "连接管理器" } }
+      }
+    },
+    "Could Not Open SSH Connection": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "无法打开 SSH 连接" } }
+      }
+    },
+    "New Remote Tab": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "新建远程标签页" } }
+      }
+    },
+    "Show Quick Connect Button": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "显示快速连接按钮" } }
+      }
+    },
+    "Favorite Connections": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "常用连接" } }
+      }
+    },
+    "Button Only": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "仅按钮" } }
+      }
+    },
+    "Sidebar": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "侧栏" } }
+      }
+    },
+    "SSH Endpoint": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "SSH 目标" } }
+      }
+    },
+    "Username (Optional)": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "用户名（可选）" } }
+      }
+    },
+    "Overrides apply only in PaneJet.": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "覆盖设置仅在 PaneJet 中生效。" } }
+      }
+    },
+    "Authentication": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "认证" } }
+      }
+    },
+    "Authentication Method": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "认证方式" } }
+      }
+    },
+    "System Config / Agent": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "系统配置 / Agent" } }
+      }
+    },
+    "Private Key": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "私钥" } }
+      }
+    },
+    "Interactive Password": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "交互式密码" } }
+      }
+    },
+    "Private Key File": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "私钥文件" } }
+      }
+    },
+    "User Certificate (Optional)": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "用户证书（可选）" } }
+      }
+    },
+    "OpenSSH prompts for the password in the terminal.": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "OpenSSH 会在终端中提示输入密码。" } }
+      }
+    },
+    "Organization": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "整理" } }
+      }
+    },
+    "Save as New": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "另存为连接" } }
+      }
+    },
+    "Choose…": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "选择…" } }
+      }
+    },
+    "Clear File Path": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "清除文件路径" } }
+      }
+    },
+    "Edit as New Connection": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "复制并编辑连接" } }
+      }
+    },
+    "No Matching Connections": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "没有匹配的连接" } }
+      }
+    },
+    "Add Connection": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "添加连接" } }
+      }
+    },
+    "Add to Favorites": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "添加收藏" } }
+      }
+    },
+    "All Connections": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "所有连接" } }
+      }
+    },
+    "Close Connections": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "关闭连接列表" } }
+      }
+    },
+    "Connecting…": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "正在连接…" } }
+      }
+    },
+    "Connection Filter": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "连接筛选" } }
+      }
+    },
+    "Default Remote Directory": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "默认远程目录" } }
+      }
+    },
+    "Delete Connection": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "删除连接" } }
+      }
+    },
+    "Delete Connection?": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "删除此连接？" } }
+      }
+    },
+    "Disconnected": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "已断开" } }
+      }
+    },
+    "Display Name": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "显示名称" } }
+      }
+    },
+    "Edit Connection": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "编辑连接" } }
+      }
+    },
+    "Enter a valid SSH host or alias, port, and absolute remote directory.": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "请输入有效的 SSH 主机或别名、端口和远程绝对路径。" } }
+      }
+    },
+    "Environment Color": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "环境颜色" } }
+      }
+    },
+    "Favorite": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "收藏" } }
+      }
+    },
+    "Favorites": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "收藏" } }
+      }
+    },
+    "Group": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "分组" } }
+      }
+    },
+    "Host or SSH Alias": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "主机或 SSH 别名" } }
+      }
+    },
+    "New Local Tab": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "新建本地标签页" } }
+      }
+    },
+    "No Connections": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "没有连接" } }
+      }
+    },
+    "Open in New Tab": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "在新标签页中打开" } }
+      }
+    },
+    "Port (Optional)": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "端口（可选）" } }
+      }
+    },
+    "Recent Connections": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "最近连接" } }
+      }
+    },
+    "PaneJet could not determine the remote directory. Starting in the login directory.": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "PaneJet 无法确定远程目录。会话将在登录目录中启动。" } }
+      }
+    },
+    "PaneJet could not open the requested remote directory. Starting in the login directory.": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "PaneJet 无法打开指定的远程目录。会话将在登录目录中启动。" } }
+      }
+    },
+    "Reconnect": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "重新连接" } }
+      }
+    },
+    "Reconnect or use a local tab or split from the File menu.": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "请重新连接，或从“文件”菜单新建本地标签页或拆分本地终端。" } }
+      }
+    },
+    "Reload SSH Config": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "重新读取 SSH 配置" } }
+      }
+    },
+    "Remove from Favorites": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "取消收藏" } }
+      }
+    },
+    "Connection Management": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "连接管理" } }
+      }
+    },
+    "SSH Session Unavailable": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "SSH 会话不可用" } }
+      }
+    },
+    "Search Connections": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "搜索连接" } }
+      }
+    },
+    "Show Tabs": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "显示标签页" } }
+      }
+    },
+    "Split Down Locally": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "向下拆分本地终端" } }
+      }
+    },
+    "Split Right Locally": {
+      "localizations": {
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "向右拆分本地终端" } }
+      }
+    },
     "Shortcuts": {
       "localizations": {
         "zh-Hans": {
@@ -9742,14 +10057,14 @@
         }
       }
     },
-    "Move tabs to the left": {
+    "Show Left Sidebar": {
       "localizations": {
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "将标签页移到左侧" } }
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "显示左侧栏" } }
       }
     },
-    "Move tabs to the top": {
+    "Hide Left Sidebar": {
       "localizations": {
-        "zh-Hans": { "stringUnit": { "state": "translated", "value": "将标签页移到顶部" } }
+        "zh-Hans": { "stringUnit": { "state": "translated", "value": "隐藏左侧栏" } }
       }
     },
     "Tabs": {

@@ -29,9 +29,10 @@ class TerminalWindow: NSWindow {
         (self?.windowController as? BaseTerminalController)?.toggleFileBrowser(self)
     }
 
-    private(set) lazy var verticalTabsAccessory = SidebarTitlebarAccessory(kind: .tabs) { [weak self] in
-        self?.terminalController?.toggleVerticalTabs(self)
-    }
+    private(set) lazy var verticalTabsAccessory = SidebarTitlebarAccessory(
+        kind: .tabs,
+        connect: { [weak self] button in self?.terminalController?.toggleSSHConnections(button) },
+        action: { [weak self] in self?.terminalController?.toggleVerticalTabs(self) })
 
     /// Our tab styles manually lay tabs over the toolbar. Leave the persistent action unobstructed.
     var fileBrowserTitlebarWidth: CGFloat {
@@ -163,6 +164,14 @@ class TerminalWindow: NSWindow {
             }
             if supportsTitlebarTabs {
                 addTitlebarAccessoryViewController(verticalTabsAccessory)
+                connectionPreferencesObserver = NotificationCenter.default.publisher(
+                    for: UserDefaults.didChangeNotification
+                ).sink { [weak self] _ in
+                    DispatchQueue.main.async {
+                        guard let self, self.verticalTabsAccessory.syncConnectionVisibility() else { return }
+                        self.refreshTitlebarTabStrip()
+                    }
+                }
             }
             resetZoomAccessory.layoutAttribute = .right
             resetZoomAccessory.view = NSHostingView(rootView: ResetZoomAccessoryView(
@@ -246,10 +255,13 @@ class TerminalWindow: NSWindow {
     }
 
     override func close() {
+        terminalController?.closeSSHConnections()
         tabTitleEditor.finishEditing(commit: true)
         NotificationCenter.default.post(name: Self.terminalWillCloseNotification, object: self)
         super.close()
     }
+
+    private var connectionPreferencesObserver: AnyCancellable?
 
     override func becomeKey() {
         super.becomeKey()
@@ -373,7 +385,7 @@ class TerminalWindow: NSWindow {
     }
 
     func syncNativeTabBarVisibility() {
-        let position = terminalController == nil ? .top : TerminalTabBarPosition.preferred()
+        let position = terminalController?.tabBarPosition ?? .top
         let changed = usesVerticalTabs != (position == .left)
         usesVerticalTabs = position == .left
         if supportsTitlebarTabs {

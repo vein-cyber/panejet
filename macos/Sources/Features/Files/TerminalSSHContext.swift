@@ -6,14 +6,19 @@ enum TerminalSSHContext: Equatable, Sendable {
     case local
     case ssh(SSHFileConnection)
     case unsupported
+
+    var host: String? {
+        if case .ssh(let connection) = self { return connection.host }
+        return nil
+    }
 }
 
 enum TerminalSSHDetector {
     static let automaticDirectoryCommand = String(cString: ghostty_ssh_directory_command())
     /// Inspect only the focused PTY's foreground group and our own user. Never
     /// infer a host from terminal output, OSC strings, window titles or history.
-    static func context(foregroundGroup: Int?) -> TerminalSSHContext {
-        guard let foregroundGroup, let group = Int32(exactly: foregroundGroup), group > 0 else { return .local }
+    static func context(foregroundGroup: Int?, session: SSHSession? = nil) -> TerminalSSHContext {
+        guard let foregroundGroup, let group = Int32(exactly: foregroundGroup), group > 0 else { return session == nil ? .local : .unsupported }
         guard let pids = processIDs(group: group) else { return .unsupported }
         var candidates: [(pid: Int32, parent: Int32)] = []
         var hasCustomSSH = false
@@ -34,8 +39,17 @@ enum TerminalSSHDetector {
         }
         // Exclude ProxyJump's child SSH process. Ambiguous pipelines are not guessed.
         let primary = candidates.filter { candidate in !candidates.contains { $0.pid == candidate.parent } }
-        guard !primary.isEmpty else { return hasCustomSSH ? .unsupported : .local }
-        guard primary.count == 1, let argv = arguments(pid: primary[0].pid),
+        guard !primary.isEmpty else { return hasCustomSSH || session != nil ? .unsupported : .local }
+        guard primary.count == 1, !hasCustomSSH else { return .unsupported }
+        if let session {
+            guard let launch = session.launch, launch.authenticated else {
+                return .unsupported
+            }
+            var connection = session.connection
+            connection.controlPath = launch.socket
+            return .ssh(connection)
+        }
+        guard let argv = arguments(pid: primary[0].pid),
               let connection = connection(arguments: argv) else { return .unsupported }
         return .ssh(connection)
     }
@@ -94,7 +108,7 @@ enum TerminalSSHDetector {
             var cursor = 0
             while cursor < flags.count {
                 let flag = flags[cursor]
-                if "vqtaATCxXY".contains(flag) { cursor += 1; continue }
+                if "vqaACxXYt".contains(flag) { cursor += 1; continue }
                 if flag == "4" || flag == "6" {
                     options.removeAll { $0.lowercased().hasPrefix("addressfamily=") }
                     options.append("AddressFamily=" + (flag == "4" ? "inet" : "inet6"))

@@ -515,6 +515,8 @@ private struct NativeSettingsView: View {
     @AppStorage("nativeSettings.showAdvanced", store: .ghostty) private var showsAdvanced = false
     @AppStorage(FileBrowserPreferences.defaultVisibleKey, store: .ghostty) private var fileBrowserDefaultVisible = false
     @AppStorage(FileBrowserPreferences.showsHiddenKey, store: .ghostty) private var fileBrowserShowsHidden = false
+    @AppStorage(SSHConnectionPreferences.buttonKey, store: .ghostty) private var showConnectionButton = true
+    @AppStorage(SSHConnectionPreferences.favoritesKey, store: .ghostty) private var automaticConnectionFavorites = false
     @State private var category: Category = .appearance
     @State private var search = ""
     @State private var shortcutFilter = ""
@@ -729,7 +731,12 @@ private struct NativeSettingsView: View {
         let hiddenCount = results.hidden.count + hiddenShortcuts.count
         let firstHiddenMatch = results.hidden.first ?? hiddenShortcuts.first.map(shortcutID)
         let showShortcuts = query.isEmpty ? category == .shortcuts : !visibleShortcuts.isEmpty
-        let hasResults = !results.visible.isEmpty || !files.isEmpty || showShortcuts
+        let showConnections = query.isEmpty ? category == .window : [
+            String(localized: "Connection Management"), String(localized: "Quick Connect"),
+            String(localized: "Show Quick Connect Button"),
+            String(localized: "Favorite Connections"),
+        ].contains { $0.localizedStandardContains(query) }
+        let hasResults = !results.visible.isEmpty || !files.isEmpty || showShortcuts || showConnections
 
         return VStack(alignment: .leading, spacing: 0) {
             if hiddenCount > 0 {
@@ -751,6 +758,7 @@ private struct NativeSettingsView: View {
                             Color.clear.frame(height: 0).id("settings.top").accessibilityHidden(true)
                                 .padding(.bottom, -22)
                             if showShortcuts { shortcutSettings(visibleShortcuts) }
+                            if showConnections { connectionSettings }
                             ForEach(results.visible, id: \.section.id) { result in
                                 sectionPanel(result.section, rows: result.rows)
                                     .disabled(model.snapshot == nil)
@@ -791,6 +799,30 @@ private struct NativeSettingsView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    }
+
+    private var connectionSettings: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Connection Management").font(.system(size: 15, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+                .accessibilityIdentifier("settings.connectionManagement")
+            card {
+                LabeledContent("Show Quick Connect Button") {
+                    Toggle("Show Quick Connect Button", isOn: $showConnectionButton).labelsHidden()
+                        .accessibilityIdentifier("settings.connections.showButton")
+                }
+                .padding(.horizontal, 14).padding(.vertical, 11)
+                rowRule
+                LabeledContent("Favorite Connections") {
+                    Picker("Favorite Connections", selection: $automaticConnectionFavorites) {
+                        Text("Button Only").tag(false)
+                        Text("Automatic").tag(true)
+                    }
+                    .labelsHidden()
+                }
+                .padding(.horizontal, 14).padding(.vertical, 11)
+            }
+        }
     }
 
     private func scrollToRevealedMatch(using proxy: ScrollViewProxy) {
