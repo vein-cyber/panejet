@@ -22,6 +22,13 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         let pane = window.groups["Terminal pane"].firstMatch
         XCTAssertTrue(pane.waitForExistence(timeout: 8))
         assertVerticalTitle("This Mac:~", in: window)
+        pane.typeText("cd -- " + quote(fixture.start) + "\r")
+        assertVerticalTitle("This Mac:start", in: window)
+        pane.typeText("/bin/sleep 5\r")
+        assertVerticalTitle("This Mac:sleep", in: window)
+        assertVerticalTitle("This Mac:start", in: window)
+        pane.typeText("cd\r")
+        assertVerticalTitle("This Mac:~", in: window)
         openConnections(window)
         let search = window.textFields["sshConnectionSearch"].firstMatch
         XCTAssertTrue(search.waitForExistence(timeout: 5))
@@ -144,8 +151,12 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         let pane = window.groups["Terminal pane"].firstMatch
         XCTAssertTrue(pane.waitForExistence(timeout: 8))
         XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:~", timeout: 8))
+        pane.typeText("cd -- " + quote(fixture.start) + "\r")
+        XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:start", timeout: 8))
         pane.typeText("/bin/sleep 5\r")
         XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:sleep", timeout: 5))
+        XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:start", timeout: 8))
+        pane.typeText("cd\r")
         XCTAssertTrue(window.wait(for: \.title, toEqual: "This Mac:~", timeout: 8))
         // Bypass the local shell's SSH wrapper to exercise an unintegrated remote shell.
         pane.typeText("/usr/bin/ssh -F " + quote(fixture.config) + " fixture-stage\r")
