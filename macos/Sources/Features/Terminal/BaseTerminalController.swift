@@ -447,6 +447,7 @@ class BaseTerminalController: NSWindowController,
         alert.alertStyle = .informational
 
         let textField = NSTextField(frame: NSRect(x: 0, y: 0, width: 250, height: 24))
+        textField.setAccessibilityIdentifier("terminalTabTitleEditor")
         textField.stringValue = titleOverride ?? window.title
         alert.accessoryView = textField
 
@@ -698,7 +699,13 @@ class BaseTerminalController: NSWindowController,
         default: return
         }
 
-        newSplit(at: oldView, direction: splitDirection, baseConfig: config)
+        if let controller = self as? TerminalController {
+            controller.withInheritedSSH(from: oldView, base: config) {
+                self.newSplit(at: oldView, direction: splitDirection, baseConfig: $0)
+            }
+        } else {
+            newSplit(at: oldView, direction: splitDirection, baseConfig: config)
+        }
     }
 
     @objc private func ghosttyDidEqualizeSplits(_ notification: Notification) {
@@ -904,13 +911,24 @@ class BaseTerminalController: NSWindowController,
             // If we have a surface, we want to listen for title changes.
             titleSurface.$title
                 .combineLatest(titleSurface.$bell)
-                .map { [weak self] in self?.computeTitle(title: $0, bell: $1) ?? "" }
+                .map { [weak self, weak titleSurface] title, bell in
+                    guard let self, let titleSurface else { return "" }
+                    return self.computeTitle(title: self.surfaceTitle(title, for: titleSurface), bell: bell)
+                }
                 .sink { [weak self] in self?.titleDidChange(to: $0) }
                 .store(in: &focusedSurfaceCancellables)
         } else {
             // There is no surface to listen to titles for.
             titleDidChange(to: "👻")
         }
+    }
+
+    func surfaceTitle(_ reportedTitle: String, for surface: Ghostty.SurfaceView) -> String {
+        surface.sshSession?.connection.host ?? reportedTitle
+    }
+
+    func refreshSurfaceTitle(for surface: Ghostty.SurfaceView) {
+        titleDidChange(to: computeTitle(title: surfaceTitle(surface.title, for: surface), bell: surface.bell))
     }
 
     private func computeTitle(title: String, bell: Bool) -> String {
@@ -930,14 +948,10 @@ class BaseTerminalController: NSWindowController,
     private func applyTitleToWindow() {
         guard let window else { return }
 
-        if let titleOverride {
-            window.title = computeTitle(
-                title: titleOverride,
-                bell: focusedSurface?.bell ?? false)
-            return
-        }
-
-        window.title = lastComputedTitle
+        let title = titleOverride.map {
+            computeTitle(title: $0, bell: focusedSurface?.bell ?? false)
+        } ?? lastComputedTitle
+        if window.title != title { window.title = title }
     }
 
     func pwdDidChange(to: URL?) {

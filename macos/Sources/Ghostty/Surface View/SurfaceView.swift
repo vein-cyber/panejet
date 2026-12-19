@@ -588,6 +588,10 @@ extension Ghostty {
         /// Wait after the command
         var waitAfterCommand: Bool = false
 
+        #if os(macOS)
+        var sshSession: SSHSession?
+        #endif
+
         /// Context for surface creation
         var context: ghostty_surface_context_e = GHOSTTY_SURFACE_CONTEXT_WINDOW
 

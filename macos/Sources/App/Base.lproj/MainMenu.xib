@@ -346,8 +346,8 @@
                                     <action selector="toggleFileBrowser:" target="-1" id="cnF-LE-002"/>
                                 </connections>
                             </menuItem>
-                            <menuItem title="Vertical Tabs" id="pJT-VT-001">
-                                <modifierMask key="keyEquivalentModifierMask"/>
+                            <menuItem title="Left Sidebar" keyEquivalent="b" id="pJT-VT-001">
+                                <modifierMask key="keyEquivalentModifierMask" option="YES" command="YES"/>
                                 <connections>
                                     <action selector="toggleVerticalTabs:" target="-1" id="pJT-VT-002"/>
                                 </connections>

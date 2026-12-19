@@ -71,7 +71,7 @@ struct FileBrowserLayoutTests {
         let tabs = SidebarTitlebarAccessory(kind: .tabs) {}
         #expect(files.layoutAttribute == .right)
         #expect(tabs.layoutAttribute == .left)
-        #expect(tabs.button.toolTip == String(localized: "Move tabs to the left"))
+        #expect(tabs.button.toolTip == String(localized: "Show Left Sidebar"))
         #expect(files.button.accessibilityLabel() == String(localized: "File Browser"))
 
         files.sync(isVisible: true)
@@ -80,7 +80,7 @@ struct FileBrowserLayoutTests {
         tabs.sync(isVisible: true)
         files.sync(isVisible: false)
         #expect((tabs.button.accessibilityValue() as? NSNumber)?.boolValue == true)
-        #expect(tabs.button.accessibilityLabel() == String(localized: "Move tabs to the top"))
+        #expect(tabs.button.accessibilityLabel() == String(localized: "Hide Left Sidebar"))
         #expect(files.button.state == .off)
     }
 

@@ -46,6 +46,7 @@ final class FileBrowserModel: ObservableObject {
     private var appliedContext: TerminalSSHContext?
     private var remoteDirectory: RemoteDirectoryReport?
     private var lastAttemptedRemoteDirectory: String?
+    private var lastRemoteForegroundGroup: Int?
     @Published private(set) var hasRemoteDirectoryReport = false
 
     var canFollowRemoteDirectory: Bool { automaticConnection && remote != nil }
@@ -102,6 +103,10 @@ final class FileBrowserModel: ObservableObject {
     ) {
         // Publishing an unchanged context every poll rebuilds open native menus.
         if terminalSSH != context { terminalSSH = context }
+        if foregroundGroup != lastRemoteForegroundGroup {
+            lastAttemptedRemoteDirectory = nil
+            lastRemoteForegroundGroup = foregroundGroup
+        }
         if case .ssh = context, let report, let foregroundGroup,
            UInt64(exactly: foregroundGroup) == report.foregroundGroup {
             remoteDirectory = report
@@ -122,9 +127,9 @@ final class FileBrowserModel: ObservableObject {
     }
 
     private func synchronizeConnection() {
-        guard !busy else { return }
         guard appliedContext != terminalSSH else { return }
         let previous = appliedContext
+        if busy, previous != nil || terminalSSH != .local { cancelOperation() }
         appliedContext = terminalSSH
         switch terminalSSH {
         case .ssh(let connection): connect(connection)

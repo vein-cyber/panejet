@@ -54,9 +54,11 @@ struct TerminalView<ViewModel: TerminalViewModel>: View {
     /// The most recently focused surface, equal to `focusedSurface` when it is non-nil.
     @State private var lastFocusedSurface: Weak<Ghostty.SurfaceView>?
 
-    private var tabBarPosition: TerminalTabBarPosition {
-        (viewModel as? TerminalController)?.tabBarPosition ?? .top
-    }
+    private var activeSurface: Ghostty.SurfaceView? { lastFocusedSurface?.value ?? focusedSurface }
+    private var terminalController: TerminalController? { viewModel as? TerminalController }
+    @State private var sshContext: TerminalSSHContext = .local
+    @State private var sshSurfaceID: UUID?
+    @State private var sshExited = false
 
     @StateObject private var fileBrowser = FileBrowserModel()
     @AppStorage(FileBrowserPreferences.widthKey, store: .ghostty)
@@ -116,25 +118,49 @@ struct TerminalView<ViewModel: TerminalViewModel>: View {
             .frame(maxWidth: .greatestFiniteMagnitude, maxHeight: .greatestFiniteMagnitude)
             .onChange(of: viewModel.fileBrowserIsShowing) { if !$0 { fileBrowser.disconnect() } }
             .onDisappear { fileBrowser.disconnect() }
-            .task(id: viewModel.fileBrowserIsShowing) {
-                guard viewModel.fileBrowserIsShowing else { return }
+            .task(id: SSHObservation(surfaceID: activeSurface?.id, filesVisible: viewModel.fileBrowserIsShowing)) {
+                guard terminalController != nil || viewModel.fileBrowserIsShowing else { return }
                 while !Task.isCancelled {
-                    let surface = lastFocusedSurface?.value ?? focusedSurface
+                    let surface = activeSurface
                     let id = surface?.id
                     let group = surface?.surfaceModel?.foregroundPID
-                    let context = await Task.detached(priority: .utility) {
-                        TerminalSSHDetector.context(foregroundGroup: group)
+                    let session = surface?.sshSession
+                    let exited = session != nil && surface?.processExited == true
+                    let (context, foregroundProcess) = await Task.detached(priority: .utility) {
+                        let context = exited ? TerminalSSHContext.unsupported :
+                            TerminalSSHDetector.context(foregroundGroup: group, session: session)
+                        let foregroundProcess = session == nil && context.host == nil
+                            ? TerminalTabTitle.foregroundProcess(group: group) : nil
+                        return (context, foregroundProcess)
                     }.value
                     guard !Task.isCancelled else { return }
-                    if id == (lastFocusedSurface?.value ?? focusedSurface)?.id {
-                        fileBrowser.observeTerminal(
-                            context, directory: surface?.pwd.map { URL(fileURLWithPath: $0) },
-                            remoteDirectory: surface?.surfaceModel?.remoteDirectoryReport, foregroundGroup: group)
+                    if id == activeSurface?.id, group == surface?.surfaceModel?.foregroundPID {
+                        sshContext = context
+                        sshSurfaceID = id
+                        sshExited = exited
+                        let report = surface?.surfaceModel?.remoteDirectoryReport
+                        if let surface {
+                            let currentReport = report.flatMap { report in
+                                group.flatMap(UInt64.init(exactly:)) == report.foregroundGroup ? report : nil
+                            }
+                            terminalController?.observeTabTitle(
+                                for: surface, context: context, report: currentReport, foregroundProcess: foregroundProcess)
+                        }
+                        if viewModel.fileBrowserIsShowing {
+                            fileBrowser.observeTerminal(
+                                context, directory: surface?.pwd.map { URL(fileURLWithPath: $0) },
+                                remoteDirectory: report, foregroundGroup: group)
+                        }
                     }
-                    try? await Task.sleep(for: .seconds(1))
+                    try? await Task.sleep(for: .milliseconds(500))
                 }
             }
         }
+    }
+
+    private struct SSHObservation: Equatable {
+        let surfaceID: UUID?
+        let filesVisible: Bool
     }
 
     private var paneLayout: some View {
@@ -151,18 +177,72 @@ struct TerminalView<ViewModel: TerminalViewModel>: View {
 
     private var terminalAndSidebars: some View {
         TerminalSidebarsLayout(
-            tabsVisible: tabBarPosition == .left,
+            tabsVisible: terminalController?.isLeftSidebarVisible == true,
             filesVisible: viewModel.fileBrowserIsShowing,
             tabsPreference: $verticalTabsWidth,
             filesPreference: $fileBrowserWidth,
             tabs: verticalTabsPane,
             files: fileBrowserPane,
-            terminal: terminalPane)
+            terminal: VStack(spacing: 0) {
+                terminalActions
+                terminalPane
+            })
     }
 
+    @AppStorage(SSHConnectionPreferences.favoritesKey, store: .ghostty)
+    private var automaticConnectionFavorites = false
+
     @ViewBuilder private var verticalTabsPane: some View {
-        if let controller = viewModel as? TerminalController {
-            VerticalTabList(model: controller.verticalTabList, controller: controller)
+        if let controller = terminalController {
+            GeometryReader { geometry in
+                VStack(spacing: 4) {
+                    HStack {
+                        Text("Tabs").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        Spacer()
+                        Button { controller.newTab(nil) } label: { Image(systemName: "plus") }
+                            .buttonStyle(.borderless)
+                            .help("New Tab").accessibilityLabel("New Tab")
+                            .accessibilityIdentifier("verticalTabAdd")
+                    }
+                    .padding(.horizontal, 10)
+                    .frame(height: 26)
+                    VerticalTabList(model: controller.verticalTabList, controller: controller)
+                    if automaticConnectionFavorites && geometry.size.width >= 150 && geometry.size.height >= 340 {
+                        SSHFavoriteTiles(store: .shared, connect: controller.openSSHSession)
+                    }
+                }
+            }
+            .modifier(TerminalSidebarStyle())
+        }
+    }
+
+    @ViewBuilder private var terminalActions: some View {
+        if let controller = terminalController {
+            let session = activeSurface?.sshSession
+            let context = activeSurface?.id == sshSurfaceID ? sshContext : .local
+            let host = session?.connection.host ?? context.host
+            if let host {
+                HStack(spacing: 7) {
+                    Circle().fill((session?.color ?? .none).tint).frame(width: 7, height: 7)
+                    Text(verbatim: host).lineLimit(1).truncationMode(.middle)
+                        .accessibilityIdentifier("sshActiveHost")
+                    if let surface = activeSurface, session != nil {
+                        if activeSurface?.id == sshSurfaceID && sshExited {
+                            Text("Disconnected").foregroundStyle(.secondary)
+                            Button("Reconnect") { controller.reconnectSSH(surface) }
+                                .accessibilityIdentifier("sshReconnect")
+                        } else if context.host == nil {
+                            Text("Connecting…").foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                }
+                .font(.caption)
+                .buttonStyle(.borderless)
+                .padding(.horizontal, 10)
+                .frame(minHeight: 26)
+                .background(.regularMaterial)
+            }
         }
     }
 
@@ -194,7 +274,6 @@ struct TerminalView<ViewModel: TerminalViewModel>: View {
             }
             .onChange(of: pwdURL) { newValue in
                 self.delegate?.pwdDidChange(to: newValue)
-                fileBrowser.follow(newValue, active: viewModel.fileBrowserIsShowing)
             }
             .onChange(of: cellSize) { newValue in
                 guard let size = newValue else { return }

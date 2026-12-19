@@ -109,20 +109,6 @@ struct VerticalTabList: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            HStack {
-                Text("Tabs").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                Spacer(minLength: 0)
-                Button {
-                    controller?.newTab(nil)
-                } label: {
-                    Image(systemName: "plus").frame(width: 24, height: 24)
-                }
-                .buttonStyle(.plain)
-                .help("New Tab").accessibilityLabel("New Tab")
-                .accessibilityIdentifier("verticalTabAdd")
-            }
-            .padding(.horizontal, 10).padding(.top, 5)
-
             ScrollView {
                 ScrollViewReader { proxy in
                     LazyVStack(spacing: 3) {
@@ -137,7 +123,6 @@ struct VerticalTabList: View {
                 }
             }
         }
-        .modifier(TerminalSidebarStyle())
     }
 
     private func row(_ tab: VerticalTabListModel.Tab) -> some View {
