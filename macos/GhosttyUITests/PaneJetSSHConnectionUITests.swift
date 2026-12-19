@@ -235,8 +235,7 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         let app = try launch(fixture, style: "tabs", position: "top")
         defer { app.terminate() }
         let knownHosts = URL(fileURLWithPath: fixture.strictKnownHosts)
-        let savedKey = try Data(contentsOf: knownHosts)
-        defer { try? savedKey.write(to: knownHosts) }
+        XCTAssertFalse(try Data(contentsOf: knownHosts).isEmpty)
         let window = app.windows.firstMatch
         let pane = window.groups["Terminal pane"].firstMatch
         XCTAssertTrue(pane.waitForExistence(timeout: 8))
@@ -244,7 +243,12 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         pane.typeText("ssh -F " + quote(fixture.strictConfig) + " -oStrictHostKeyChecking=yes fixture-stage\r")
         assertShellStarted(fixture.remoteStarts, after: starts, directory: fixture.home)
         assertPath(fixture.home, app: app)
-        try Data().write(to: knownHosts)
+        // The test runner can read the fixture files. The fixture shell owns
+        // the write, as it does for simulated disconnects.
+        pane.typeText(": > " + quote(fixture.strictKnownHosts) + "\r")
+        let removedKey = NSPredicate { _, _ in (try? Data(contentsOf: knownHosts).isEmpty) == true }
+        expectation(for: removedKey, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
         for action in ["New Remote Tab", "Split Down"] {
             app.menuBars.menuBarItems["File"].click()
             app.menuItems[action].firstMatch.click()
@@ -254,6 +258,7 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
             XCTAssertTrue(current.textViews.matching(failure).firstMatch.waitForExistence(timeout: 5))
             XCTAssertEqual(shellStarts(fixture.remoteStarts).count, starts + 1)
             XCTAssertTrue(try Data(contentsOf: knownHosts).isEmpty)
+            capture(current, name: action == "New Remote Tab" ? "ssh-unknown-key-tab" : "ssh-unknown-key-split")
             if action == "New Remote Tab" { app.typeKey("w", modifierFlags: .command) }
         }
     }
