@@ -553,6 +553,12 @@ typedef struct {
   uint32_t cell_height_px;
 } ghostty_surface_size_s;
 
+// C representation of window-padding-x and window-padding-y for ghostty_config_get.
+typedef struct {
+  uint32_t top_left;
+  uint32_t bottom_right;
+} ghostty_config_window_padding_s;
+
 // Config types
 
 // config.Path

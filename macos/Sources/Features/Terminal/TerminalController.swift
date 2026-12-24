@@ -48,6 +48,7 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
 
     private(set) lazy var verticalTabList = VerticalTabListModel()
     private var sshConnectionsPopover: NSPopover?
+    var isSSHConnectionsShowing: Bool { sshConnectionsPopover?.isShown == true }
     private var automaticTitle: (surfaceID: UUID, title: String)?
     private let localHome = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
     @Published private(set) var tabBarPosition = TerminalTabBarPosition.preferred()
@@ -1457,9 +1458,13 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             closeSSHConnections()
             return
         }
-        guard let window = window as? TerminalWindow else { return }
+        showSSHConnections(returnFocusTo: focusedSurface, anchor: sender as? NSButton)
+    }
+
+    func showSSHConnections(returnFocusTo surface: Ghostty.SurfaceView?, anchor sender: NSButton? = nil) {
+        guard !isSSHConnectionsShowing, let window = window as? TerminalWindow else { return }
         let accessory = window.verticalTabsAccessory
-        let button = sender as? NSButton ?? accessory.connectionButton
+        let button = sender ?? accessory.connectionButton
         let candidates: [NSButton?] = [button, accessory.button]
         let anchor = candidates.compactMap { $0 }.first {
             $0.window === window && !$0.isHiddenOrHasHiddenAncestor
@@ -1485,6 +1490,10 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
             }, manage: { [weak self] add in
                 self?.closeSSHConnections()
                 SSHConnectionManager.shared.show(from: self, add: add)
+            }, cancelQuickConnect: { [weak self, weak surface] in
+                self?.closeSSHConnections()
+                guard let self, let surface, surface.window === self.window else { return }
+                self.focusSurface(surface)
             }, listState: state).frame(width: 340, height: 380))
         sshConnectionsPopover = popover
         popover.show(relativeTo: rect, of: positioningView, preferredEdge: positioningView.isFlipped ? .maxY : .minY)

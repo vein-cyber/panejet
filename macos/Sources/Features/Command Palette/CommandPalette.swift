@@ -21,6 +21,7 @@ struct CommandOption: Identifiable, Hashable {
     let emphasis: Bool
     /// Sort key for stable ordering when titles are equal.
     let sortKey: ObjectIdentifier?
+    let searchTerms: [String]
     /// The action to perform when this option is selected.
     let action: () -> Void
 
@@ -34,6 +35,7 @@ struct CommandOption: Identifiable, Hashable {
         badge: String? = nil,
         emphasis: Bool = false,
         sortKey: ObjectIdentifier? = nil,
+        searchTerms: [String] = [],
         action: @escaping () -> Void
     ) {
         self.title = title
@@ -45,6 +47,7 @@ struct CommandOption: Identifiable, Hashable {
         self.badge = badge
         self.emphasis = emphasis
         self.sortKey = sortKey
+        self.searchTerms = searchTerms
         self.action = action
     }
 
@@ -478,14 +481,17 @@ struct CommandOptionMatch {
     /// How closely the option's leading color matches a color name in the
     /// query, from 0 (no match) to 1 (exact).
     let colorScore: Double
-    /// Which text field matched, ranked: title (3), subtitle (2),
-    /// description (1), none (0).
+    /// Exact title or alias (4), fuzzy title or alias (3), subtitle (2), description (1), none (0).
     let textScore: Int
 
     /// Returns nil if the option doesn't match the query at all.
     init?(option: CommandOption, query: String) {
         let colorScore = Self.colorMatchScore(for: option.leadingColor, query: query)
-        let textScore: Int = if option.title.matchedIndices(for: query) != nil {
+        let textScore: Int = if option.title.localizedCaseInsensitiveCompare(query) == .orderedSame ||
+            option.searchTerms.contains(where: { $0.localizedCaseInsensitiveCompare(query) == .orderedSame }) {
+            4
+        } else if option.title.matchedIndices(for: query) != nil ||
+            option.searchTerms.contains(where: { $0.matchedIndices(for: query) != nil }) {
             3
         } else if option.subtitle?.matchedIndices(for: query) != nil {
             2

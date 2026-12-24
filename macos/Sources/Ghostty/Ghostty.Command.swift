@@ -5,6 +5,7 @@ extension Ghostty {
     struct Command: Sendable {
         /// The title of the command.
         let title: String
+        let sourceTitle: String
 
         /// Human-friendly description of what this command will do.
         let description: String
@@ -34,6 +35,7 @@ extension Ghostty {
             // Default command metadata is maintained by libghostty and translated
             // through gettext. User-defined command strings are safe here too:
             // gettext returns the original value when no translation exists.
+            self.sourceTitle = String(cString: cValue.title)
             self.title = String(cString: ghostty_translate(cValue.title))
             self.description = String(cString: ghostty_translate(cValue.description))
             self.action = String(cString: cValue.action)

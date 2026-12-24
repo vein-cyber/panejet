@@ -740,6 +740,13 @@ extension Ghostty {
             return Scrollbar(rawValue: str) ?? defaultValue
         }
 
+        var horizontalWindowPadding: Double {
+            var padding = ghostty_config_window_padding_s()
+            let key = "window-padding-x"
+            guard let config, ghostty_config_get(config, &padding, key, UInt(key.utf8.count)) else { return 4 }
+            return Double(padding.top_left) + Double(padding.bottom_right)
+        }
+
         var commandPaletteEntries: [Ghostty.Command] {
             guard let config = self.config else { return [] }
             var v: ghostty_config_command_list_s = .init()

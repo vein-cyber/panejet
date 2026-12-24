@@ -77,6 +77,8 @@ struct SSHConnectionCenter: View {
     @ObservedObject var store: SSHConnectionStore
     var connect: (SSHSession) -> Bool
     var manage: ((Bool) -> Void)?
+    var cancelQuickConnect: (() -> Void)?
+    @FocusState private var destinationFocused: Bool
 
     @ObservedObject var listState: SSHConnectionListState
     @State private var search = ""
@@ -95,18 +97,27 @@ struct SSHConnectionCenter: View {
         return (try? connection.endpointArguments()) == nil ? nil : connection
     }
 
+    private var query: String { search.trimmingCharacters(in: .whitespacesAndNewlines) }
+
     private var visible: [SSHConnectionProfile] {
         let matched = store.profiles.filter { profile in
             (filter != .favorites || profile.favorite) &&
                 (filter != .recent || profile.lastOpened != nil) &&
-                (search.isEmpty || [profile.label, profile.destination, profile.group].contains {
-                    $0.localizedCaseInsensitiveContains(search)
-                })
+                profile.matchesSearch(query)
         }
         if filter == .recent {
             return matched.sorted { ($0.lastOpened ?? .distantPast) > ($1.lastOpened ?? .distantPast) }
         }
         return matched.sorted { $0.label.localizedStandardCompare($1.label) == .orderedAscending }
+    }
+
+    private var emptyMessage: LocalizedStringKey {
+        if !query.isEmpty { return "No Matching Connections" }
+        switch store.profiles.isEmpty ? .all : filter {
+        case .all: return "No Connections"
+        case .favorites: return "No Favorite Connections"
+        case .recent: return "No Recent Connections"
+        }
     }
 
     var body: some View {
@@ -116,36 +127,49 @@ struct SSHConnectionCenter: View {
                 HStack {
                     TextField("Quick Connect", text: $destination, prompt: Text(verbatim: "user@host"))
                         .accessibilityIdentifier("sshQuickConnect")
+                        .focused($destinationFocused)
                         .onSubmit(openQuickConnection)
+                        .onExitCommand { cancelQuickConnect?() }
+                        .onAppear { DispatchQueue.main.async { destinationFocused = true } }
                     Button("Connect", action: openQuickConnection).disabled(quickConnection == nil)
                 }
                 .padding(.horizontal, 8)
             }
-            HStack(spacing: 5) {
-                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("Search Connections", text: $search).textFieldStyle(.plain)
-                    .accessibilityIdentifier("sshConnectionSearch")
-            }
-            .padding(6)
-            .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 6))
-            .padding(.horizontal, 8)
-
-            HStack {
-                Picker("Connection Filter", selection: $filter) {
-                    ForEach(SSHConnectionListState.Filter.allCases) { Text($0.title).tag($0) }
+            if !store.profiles.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                    TextField("Search Connections", text: $search).textFieldStyle(.plain)
+                        .accessibilityIdentifier("sshConnectionSearch")
                 }
-                .labelsHidden().controlSize(.small)
-                .accessibilityIdentifier("sshConnectionFilter")
-                Spacer(minLength: 0)
-                Button { store.refresh() } label: { Image(systemName: "arrow.clockwise") }
-                    .buttonStyle(.borderless)
-                    .help("Reload SSH Config").accessibilityLabel("Reload SSH Config")
-                Button(action: add) { Image(systemName: "plus") }
-                    .buttonStyle(.borderless)
-                    .help("Add Connection").accessibilityLabel("Add Connection")
-                    .accessibilityIdentifier("sshAddConnection")
+                .padding(6)
+                .background(.quaternary.opacity(0.3), in: RoundedRectangle(cornerRadius: 6))
+                .padding(.horizontal, 8)
             }
-            .padding(.horizontal, 8)
+
+            if manage == nil || !store.profiles.isEmpty {
+                HStack {
+                    if !store.profiles.isEmpty {
+                        Picker("Connection Filter", selection: $filter) {
+                            ForEach(SSHConnectionListState.Filter.allCases) { Text($0.title).tag($0) }
+                        }
+                        .labelsHidden().controlSize(.small)
+                        .accessibilityIdentifier("sshConnectionFilter")
+                    }
+                    Spacer(minLength: 0)
+                    if manage == nil || store.profiles.contains(where: \.isDiscovered) {
+                        Button { store.refresh() } label: { Image(systemName: "arrow.clockwise") }
+                            .buttonStyle(.borderless)
+                            .help("Reload SSH Config").accessibilityLabel("Reload SSH Config")
+                    }
+                    if !store.profiles.isEmpty {
+                        Button(action: add) { Image(systemName: "plus") }
+                            .buttonStyle(.borderless)
+                            .help("Add Connection").accessibilityLabel("Add Connection")
+                            .accessibilityIdentifier("sshAddConnection")
+                    }
+                }
+                .padding(.horizontal, 8)
+            }
 
             List(selection: $selection) {
                 if filter == .recent {
@@ -183,21 +207,23 @@ struct SSHConnectionCenter: View {
             } primaryAction: { ids in
                 if let profile = visible.first(where: { ids.contains($0.id) }) { open(profile) }
             }
+            .accessibilityIdentifier("sshConnectionList")
             .overlay {
                 if visible.isEmpty {
                     VStack(spacing: 7) {
-                        Image(systemName: search.isEmpty ? "link" : "magnifyingglass")
+                        Image(systemName: query.isEmpty ? "link" : "magnifyingglass")
                             .font(.title3).accessibilityHidden(true)
-                        (search.isEmpty ? Text("No Connections") : Text("No Matching Connections"))
+                        Text(emptyMessage)
                             .font(.caption.weight(.medium))
-                        if search.isEmpty && filter == .all {
-                            Button("Add Connection", action: add).buttonStyle(.borderless)
+                        if store.profiles.isEmpty {
+                            Button("Add Connection", action: add)
+                                .buttonStyle(.borderless)
+                                .accessibilityIdentifier("sshAddConnection")
                         }
                     }
                     .foregroundStyle(.secondary).padding(8)
                 }
             }
-            .accessibilityIdentifier("sshConnectionList")
 
             if let selected = visible.first(where: { $0.id == selection }) {
                 HStack(spacing: 12) {
@@ -227,8 +253,16 @@ struct SSHConnectionCenter: View {
             filter = listState.initialFilter
             store.refresh()
         }
+        .onChange(of: store.profiles.isEmpty) { isEmpty in
+            if isEmpty {
+                search = ""
+                filter = .all
+            }
+        }
         .sheet(item: $listState.editing) { profile in
-            SSHConnectionEditor(profile: profile, configFile: store.configFile, save: store.save)
+            SSHConnectionEditor(
+                profile: profile, isNew: !store.profiles.contains { $0.id == profile.id },
+                configFile: store.configFile, save: store.save)
         }
         .alert("Delete Connection?", isPresented: Binding(
             get: { deleting != nil },
@@ -350,6 +384,7 @@ final class SSHConnectionManager: NSWindowController {
 private struct SSHConnectionEditor: View {
     @Environment(\.dismiss) private var dismiss
     @State var profile: SSHConnectionProfile
+    let isNew: Bool
     @State private var choosingFile = false
     @State private var choosingCertificate = false
     var configFile: String?
@@ -371,7 +406,8 @@ private struct SSHConnectionEditor: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            (profile.host.isEmpty ? Text("Add Connection") : Text("Edit Connection"))
+            (isNew ? Text("Add Connection") : Text("Edit Connection"))
+                .accessibilityIdentifier("sshProfileEditorTitle")
                 .font(.headline).padding(16)
             Form {
                 Section("SSH Endpoint") {
@@ -380,6 +416,7 @@ private struct SSHConnectionEditor: View {
                         .disabled(profile.isDiscovered)
                         .accessibilityIdentifier("sshProfileHost")
                     TextField("Port (Optional)", text: $profile.port)
+                        .accessibilityIdentifier("sshProfilePort")
                     TextField("Username (Optional)", text: optional(\.username))
                         .accessibilityIdentifier("sshProfileUsername")
                     if profile.isDiscovered {

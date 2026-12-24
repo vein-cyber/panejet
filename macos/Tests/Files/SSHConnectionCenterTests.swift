@@ -3,6 +3,16 @@ import Testing
 @testable import Ghostty
 
 struct SSHConnectionCenterTests {
+    @Test func searchMatchesPortAndExistingConnectionFields() {
+        let profile = SSHConnectionProfile(
+            id: "test", isDiscovered: false, name: "Build Server", host: "builder.invalid",
+            port: "22222", group: "Staging", username: "operator")
+        for query in ["", "build server", "BUILDER.invalid", "operator", "staging", "22222", "2222"] {
+            #expect(profile.matchesSearch(query))
+        }
+        #expect(!profile.matchesSearch("33333"))
+    }
+
     @MainActor @Test func failedRemotePreparationDoesNotReturnTheLocalSplitConfiguration() throws {
         let local = Ghostty.SurfaceConfiguration()
         let connection = SSHFileConnection(host: "fixture")

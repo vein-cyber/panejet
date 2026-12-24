@@ -25,16 +25,29 @@ struct TerminalSidebarWidths: Equatable {
         sidebar == .tabs ? tabs : files
     }
 
-    static func budget(in width: Double, tabsVisible: Bool, filesVisible: Bool) -> Double {
+    static func budget(
+        in width: Double, tabsVisible: Bool, filesVisible: Bool, splitReserve: Double = 0
+    ) -> Double {
         guard width.isFinite, width > 0 else { return 0 }
         // Protect a usable terminal before assigning the sidebars any width.
-        let terminalReserve = min(320, max(240, width * 0.45))
+        let terminalReserve = max(splitReserve, min(320, max(240, width * 0.45)))
         let dividers = (tabsVisible ? divider : 0) + (filesVisible ? divider : 0)
         return max(0, width - terminalReserve - dividers)
     }
 
-    static func fit(tabs: Double?, files: Double?, in width: Double) -> Self {
-        let budget = budget(in: width, tabsVisible: tabs != nil, filesVisible: files != nil)
+    static func fit(
+        tabs: Double?, files: Double?, in width: Double,
+        splitReserve: Double = 0, mostRecentlyOpened: TerminalSidebar = .files
+    ) -> Self {
+        let budget = budget(in: width, tabsVisible: tabs != nil, filesVisible: files != nil, splitReserve: splitReserve)
+        if tabs != nil, files != nil,
+           budget < TerminalSidebar.tabs.minimumWidth + TerminalSidebar.files.minimumWidth,
+           budget < Self.budget(in: width, tabsVisible: true, filesVisible: true) {
+            // Decide from the full requested layout so hiding a sidebar cannot change the threshold.
+            let older = mostRecentlyOpened == .tabs ? TerminalSidebar.files : .tabs
+            return fit(tabs: older == .tabs ? nil : tabs, files: older == .files ? nil : files,
+                       in: width, splitReserve: splitReserve)
+        }
         let preferred = Self(
             tabs: tabs.map(TerminalSidebar.tabs.normalizedWidth) ?? 0,
             files: files.map(TerminalSidebar.files.normalizedWidth) ?? 0)
@@ -57,13 +70,13 @@ struct TerminalSidebarWidths: Equatable {
 
     static func resizePreference(
         for sidebar: TerminalSidebar, from current: Double, to requested: Double,
-        otherPreference: Double?, in width: Double
+        otherPreference: Double?, in width: Double, splitReserve: Double = 0
     ) -> Double? {
         let other = sidebar == .tabs ? TerminalSidebar.files : .tabs
         let otherMinimum = otherPreference == nil ? 0 : other.minimumWidth
         let otherExtra = otherPreference.map { other.normalizedWidth($0) - otherMinimum } ?? 0
         let budget = budget(in: width, tabsVisible: sidebar == .tabs || otherPreference != nil,
-                            filesVisible: sidebar == .files || otherPreference != nil)
+                            filesVisible: sidebar == .files || otherPreference != nil, splitReserve: splitReserve)
         let extraBudget = budget - sidebar.minimumWidth - otherMinimum
         guard extraBudget > 0 else { return nil }
 
@@ -86,6 +99,7 @@ struct TerminalSidebarsLayout<Tabs: View, Files: View, Terminal: View>: View {
     @Environment(\.terminalSidebarAppearance) private var appearance
     var tabsVisible: Bool
     var filesVisible: Bool
+    var splitReserve: Double = 0
     @Binding var tabsPreference: Double
     @Binding var filesPreference: Double
     let tabs: Tabs
@@ -93,6 +107,7 @@ struct TerminalSidebarsLayout<Tabs: View, Files: View, Terminal: View>: View {
     let terminal: Terminal
 
     @State private var drag: ResizeDrag?
+    @State private var mostRecentlyOpened: TerminalSidebar = .files
 
     private struct ResizeDrag {
         let sidebar: TerminalSidebar
@@ -110,18 +125,19 @@ struct TerminalSidebarsLayout<Tabs: View, Files: View, Terminal: View>: View {
             ZStack(alignment: .topLeading) {
                 terminal.frame(width: max(0, filesStart - terminalStart), height: height).offset(x: terminalStart)
                 if tabsVisible {
-                    tabs.frame(width: widths.tabs, height: height).clipped().accessibilityHidden(widths.tabs == 0)
+                    tabs.frame(width: widths.tabs, height: height).clipped()
+                        .allowsHitTesting(widths.tabs > 0).accessibilityHidden(widths.tabs == 0)
                 }
                 if filesVisible {
                     files.frame(width: widths.files, height: height).clipped()
-                        .accessibilityHidden(widths.files == 0).offset(x: width - widths.files)
+                        .allowsHitTesting(widths.files > 0).accessibilityHidden(widths.files == 0).offset(x: width - widths.files)
                 }
                 if widths.tabs > 0 {
-                    resizeHandle(.tabs, start: fitted.tabs, width: widths.tabs, available: width)
+                    resizeHandle(.tabs, start: fitted.tabs, width: widths.tabs, available: width, otherVisible: fitted.files > 0)
                         .position(x: terminalStart - 0.5, y: height / 2)
                 }
                 if widths.files > 0 {
-                    resizeHandle(.files, start: fitted.files, width: widths.files, available: width)
+                    resizeHandle(.files, start: fitted.files, width: widths.files, available: width, otherVisible: fitted.tabs > 0)
                         .position(x: filesStart + 0.5, y: height / 2)
                 }
             }
@@ -129,21 +145,28 @@ struct TerminalSidebarsLayout<Tabs: View, Files: View, Terminal: View>: View {
             .coordinateSpace(name: "terminalSidebars")
             .onChange(of: width) { _ in drag = nil }
         }
-        .onChange(of: tabsVisible) { _ in drag = nil }
-        .onChange(of: filesVisible) { _ in drag = nil }
+        .onChange(of: splitReserve) { _ in drag = nil }
+        .onChange(of: tabsVisible) { visible in
+            if visible { mostRecentlyOpened = .tabs }
+            drag = nil
+        }
+        .onChange(of: filesVisible) { visible in
+            if visible { mostRecentlyOpened = .files }
+            drag = nil
+        }
     }
 
     private func fittedWidths(in width: Double, applying resize: ResizeDrag? = nil) -> TerminalSidebarWidths {
         let tabsWidth = resize?.sidebar == .tabs ? (resize?.preferredWidth ?? tabsPreference) : tabsPreference
         let filesWidth = resize?.sidebar == .files ? (resize?.preferredWidth ?? filesPreference) : filesPreference
         return TerminalSidebarWidths.fit(tabs: tabsVisible ? tabsWidth : nil, files: filesVisible ? filesWidth : nil,
-                                         in: width)
+                                         in: width, splitReserve: splitReserve, mostRecentlyOpened: mostRecentlyOpened)
     }
 
-    private func resizeHandle(_ sidebar: TerminalSidebar, start: Double, width: Double, available: Double) -> some View {
-        let otherPreference = sidebar == .tabs
-            ? (filesVisible ? filesPreference : nil)
-            : (tabsVisible ? tabsPreference : nil)
+    private func resizeHandle(
+        _ sidebar: TerminalSidebar, start: Double, width: Double, available: Double, otherVisible: Bool
+    ) -> some View {
+        let otherPreference = otherVisible ? (sidebar == .tabs ? filesPreference : tabsPreference) : nil
         return ZStack {
             Color.clear.contentShape(Rectangle())
             Rectangle()
@@ -164,7 +187,7 @@ struct TerminalSidebarsLayout<Tabs: View, Files: View, Terminal: View>: View {
             .onChanged { gesture in
                 let change = sidebar == .tabs ? gesture.translation.width : -gesture.translation.width
                 drag = TerminalSidebarWidths.resizePreference(
-                    for: sidebar, from: start, to: start + change, otherPreference: otherPreference, in: available
+                    for: sidebar, from: start, to: start + change, otherPreference: otherPreference, in: available, splitReserve: splitReserve
                 ).map { ResizeDrag(sidebar: sidebar, preferredWidth: $0) }
             }
             .onEnded { _ in
@@ -187,7 +210,7 @@ struct TerminalSidebarsLayout<Tabs: View, Files: View, Terminal: View>: View {
             @unknown default: return
             }
             if let preference = TerminalSidebarWidths.resizePreference(
-                for: sidebar, from: width, to: width + change, otherPreference: otherPreference, in: available
+                for: sidebar, from: width, to: width + change, otherPreference: otherPreference, in: available, splitReserve: splitReserve
             ) {
                 save(preference, for: sidebar)
             }

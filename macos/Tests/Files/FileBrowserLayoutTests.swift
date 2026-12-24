@@ -553,6 +553,26 @@ struct FileBrowserLayoutTests {
     }
 
     @Test(arguments: [TerminalSidebar.tabs, .files])
+    func horizontalSplitsCompressThenTemporarilyHideTheOlderSidebar(recent: TerminalSidebar) {
+        let reserve = 344.0 // Two 20-column panes with 8.3 pt cells plus padding and divider.
+        let compact = TerminalSidebarWidths.fit(tabs: 192, files: 280, in: 512,
+                                                 splitReserve: reserve, mostRecentlyOpened: recent)
+        #expect(compact[recent] > 0)
+        #expect(compact[recent == .tabs ? .files : .tabs] == 0)
+        #expect(512 - compact.tabs - compact.files - 1 >= reserve)
+
+        let restored = TerminalSidebarWidths.fit(tabs: 192, files: 280, in: 800,
+                                                   splitReserve: reserve, mostRecentlyOpened: recent)
+        #expect(restored.tabs >= 144 && restored.files >= 224)
+        #expect(800 - restored.tabs - restored.files - 2 >= reserve)
+        #expect(TerminalSidebarWidths.fit(tabs: 192, files: 280, in: 1000, splitReserve: reserve)
+            == .init(tabs: 192, files: 280))
+        #expect(TerminalSidebarWidths.fit(tabs: 192, files: 280, in: 512, splitReserve: 200)
+            == TerminalSidebarWidths.fit(tabs: 192, files: 280, in: 512))
+        #expect(TerminalSidebarWidths.fit(tabs: 192, files: nil, in: 512, splitReserve: reserve).files == 0)
+    }
+
+    @Test(arguments: [TerminalSidebar.tabs, .files])
     func constrainedResizeKeepsTheDividerAtTheRequestedWidth(sidebar: TerminalSidebar) throws {
         let tabs = TerminalSidebar.tabs.maximumWidth
         let files = TerminalSidebar.files.maximumWidth
