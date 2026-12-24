@@ -73,8 +73,6 @@ final class GhosttyCommandPaletteTests: GhosttyCustomConfigCase {
             let output = XCTNSPredicateExpectation(
                 predicate: NSPredicate(format: "value CONTAINS %@", "\npalette-focus-restored"), object: terminal)
             XCTAssertEqual(XCTWaiter.wait(for: [output], timeout: 5), .completed)
-
-
         }
     }
 
