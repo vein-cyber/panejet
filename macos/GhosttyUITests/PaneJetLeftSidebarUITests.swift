@@ -1,4 +1,3 @@
-import ApplicationServices
 import AppKit
 import XCTest
 
@@ -25,7 +24,7 @@ final class PaneJetLeftSidebarUITests: GhosttyCustomConfigCase {
 
     @MainActor
     func testSplitColumnsAndSidebarRestoration() throws {
-        let app = try launchPolishFixture()
+        let app = try launchPolishFixture().app
         defer { app.terminate() }
         let window = app.windows.firstMatch
         XCTAssertTrue(window.waitForExistence(timeout: 8))
@@ -65,24 +64,48 @@ final class PaneJetLeftSidebarUITests: GhosttyCustomConfigCase {
         screenshot(window, name: "split-800pt-restored")
 
         right.click()
-        window.typeKey("g", modifierFlags: [.control, .shift])
-        let command = window.textFields.firstMatch
-        XCTAssertTrue(command.waitForExistence(timeout: 5))
+        app.typeKey("j", modifierFlags: [.control, .shift])
+        resize(window, to: 512)
+        let uneven = try [columns(app, in: left), columns(app, in: right)]
+        XCTAssertTrue(uneven.allSatisfy { $0 >= 20 }, "512 pt with uneven split: \(uneven)")
+        XCTAssertNotEqual(uneven[0], uneven[1])
+        screenshot(window, name: "split-512pt-uneven-\(uneven.map(String.init).joined(separator: "-"))-cols")
+        resize(window, to: 800)
+        XCTAssertTrue(tabDivider.waitForExistence(timeout: 5))
+        XCTAssertTrue(fileDivider.exists)
+
+        right.click()
+        let quickSearch = openPolishPalette(window)
+        quickSearch.typeText("SSH")
+        app.typeKey(.return, modifierFlags: [])
+        let address = window.textFields["sshQuickConnect"].firstMatch
+        XCTAssertTrue(address.waitForExistence(timeout: 5))
+        window.typeText("fixture.invalid")
+        XCTAssertEqual(address.value as? String, "fixture.invalid")
+        address.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(address.waitForNonExistence(timeout: 5))
+        assertTerminalReceives("returned-to-right", app: app, pane: right)
+
+        app.typeKey("t", modifierFlags: .command)
+        XCTAssertTrue(right.waitForNonExistence(timeout: 5))
+        let command = openPolishPalette(window)
         command.typeText("Focus: Shared Fixture")
         let jumps = window.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Focus: Shared Fixture"))
         XCTAssertTrue(jumps.firstMatch.waitForExistence(timeout: 5))
-        XCTAssertEqual(jumps.count, 1)
-        app.typeKey(.return, modifierFlags: [])
-        app.typeText("echo jumped-to-left")
-        app.typeKey(.return, modifierFlags: [])
-        let focused = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "value CONTAINS %@", "\njumped-to-left"), object: left)
-        XCTAssertEqual(XCTWaiter.wait(for: [focused], timeout: 5), .completed)
+        XCTAssertEqual(jumps.count, 2)
+        let first = jumps.matching(NSPredicate(format: "label CONTAINS %@", "(Pane 1)")).firstMatch
+        let second = jumps.matching(NSPredicate(format: "label CONTAINS %@", "(Pane 2)")).firstMatch
+        XCTAssertTrue(first.exists)
+        XCTAssertTrue(second.exists)
+        screenshot(window, name: "cross-tab-same-title-pane-targets")
+        first.click()
+        XCTAssertTrue(right.waitForExistence(timeout: 5))
+        assertTerminalReceives("jumped-to-left", app: app, pane: left)
     }
 
     @MainActor
     func testConnectionEmptyStatesPortSearchAndEditor() throws {
-        let app = try launchPolishFixture()
+        let app = try launchPolishFixture().app
         defer { app.terminate() }
         let window = app.windows.firstMatch
         XCTAssertTrue(window.waitForExistence(timeout: 8))
@@ -143,17 +166,67 @@ final class PaneJetLeftSidebarUITests: GhosttyCustomConfigCase {
         }
     }
 
+    @MainActor
+    func testSSHConfigAliasReload() throws {
+        let (app, config) = try launchPolishFixture(aliases: "Host fixture-old\n")
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 8))
+        window.buttons["showSSHConnections"].firstMatch.click()
+        let quickReload = window.buttons["Reload SSH Config"].firstMatch
+        let old = window.descendants(matching: .any)["sshConnection-config:fixture-old"].firstMatch
+        let new = window.descendants(matching: .any)["sshConnection-config:fixture-new"].firstMatch
+        XCTAssertTrue(old.waitForExistence(timeout: 5))
+        XCTAssertTrue(quickReload.exists)
+
+        try "Host fixture-old fixture-new\n".write(to: config, atomically: true, encoding: .utf8)
+        quickReload.click()
+        XCTAssertTrue(new.waitForExistence(timeout: 5))
+        XCTAssertTrue(old.exists)
+        let popover = window.popovers.firstMatch
+        screenshot(popover.exists ? popover : window, name: "quick-connect-reload-added-alias")
+
+        try "".write(to: config, atomically: true, encoding: .utf8)
+        quickReload.click()
+        XCTAssertTrue(new.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(old.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(quickReload.exists)
+        XCTAssertTrue(window.buttons["sshAddConnection"].firstMatch.exists)
+        window.buttons["sshManageConnections"].firstMatch.click()
+        let manager = app.windows["Connection Manager"].firstMatch
+        XCTAssertTrue(manager.waitForExistence(timeout: 5))
+        XCTAssertTrue(manager.buttons["Reload SSH Config"].firstMatch.exists)
+        screenshot(manager, name: "manager-reload-without-aliases")
+    }
+
+    @MainActor
+    private func openPolishPalette(_ window: XCUIElement) -> XCUIElement {
+        window.typeKey("g", modifierFlags: [.control, .shift])
+        let search = window.textFields.firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        return search
+    }
+
+    @MainActor
+    private func assertTerminalReceives(_ marker: String, app: XCUIApplication, pane: XCUIElement) {
+        app.typeText("echo \(marker)")
+        app.typeKey(.return, modifierFlags: [])
+        let output = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "value CONTAINS %@", "\n\(marker)"), object: pane)
+        XCTAssertEqual(XCTWaiter.wait(for: [output], timeout: 5), .completed)
+    }
+
     private func connectionMessage(_ message: String, in manager: XCUIElement) -> XCUIElement {
         manager.staticTexts.matching(NSPredicate(format: "label == %@ OR value == %@", message, message)).firstMatch
     }
 
     @MainActor
-    private func launchPolishFixture() throws -> XCUIApplication {
+    private func launchPolishFixture(aliases: String = "") throws -> (app: XCUIApplication, sshConfig: URL) {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try FileManager.default.removeItem(at: root) }
         let config = root.appendingPathComponent("config")
-        try Data().write(to: config)
+        try aliases.write(to: config, atomically: true, encoding: .utf8)
         try updateConfig("""
         command = /usr/bin/env PS1=fixture$ HISTFILE=/dev/null /bin/bash --noprofile --norc
         shell-integration = none
@@ -162,11 +235,16 @@ final class PaneJetLeftSidebarUITests: GhosttyCustomConfigCase {
         confirm-close-surface = false
         working-directory = \(root.path)
         keybind = ctrl+shift+g=toggle_command_palette
+        keybind = ctrl+shift+j=resize_split:left,24
         window-width = 99
         window-height = 28
+        window-position-x = 90
+        window-position-y = 60
+        auto-update = off
         title = Shared Fixture
         """)
         let app = try ghosttyApplication(defaultsSuite: "PaneJet.Polish." + UUID().uuidString)
+        app.launchEnvironment["HOME"] = root.path
         app.launchEnvironment["CFFIXED_USER_HOME"] = root.path
         app.launchEnvironment["ZDOTDIR"] = root.path
         app.launchEnvironment["PANEJET_UI_TEST_SSH_CONFIG"] = config.path
@@ -174,35 +252,21 @@ final class PaneJetLeftSidebarUITests: GhosttyCustomConfigCase {
             "-AppleLanguages", "(en)", "-terminal.tabBarPosition", "top", "-fileBrowser.defaultVisible", "NO"
         ]
         app.launch()
-        return app
+        return (app, config)
     }
 
     @MainActor
     private func resize(_ window: XCUIElement, to width: CGFloat) {
-        let difference = width - window.frame.width
-        if abs(difference) > 2 {
-            if AXIsProcessTrusted(),
-               let process = NSRunningApplication.runningApplications(withBundleIdentifier: "com.vein-cyber.ghostty-cn.debug")
-                   .first(where: { $0.isActive }),
-               let terminal = axMainWindow(process.processIdentifier) {
-                var size = CGSize(width: width, height: window.frame.height)
-                if let value = AXValueCreate(.cgSize, &size) {
-                    XCTAssertEqual(AXUIElementSetAttributeValue(terminal, kAXSizeAttribute as CFString, value), .success)
-                }
-            } else {
-                let edge = window.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 0.13))
-                    .withOffset(CGVector(dx: -0.5, dy: 0))
-                edge.press(forDuration: 0.2, thenDragTo: edge.withOffset(CGVector(dx: difference, dy: 0)))
-            }
+        for _ in 0..<3 {
+            let difference = width - window.frame.width
+            if abs(difference) <= 1 { break }
+            let edge = window.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 0.5))
+                .withOffset(CGVector(dx: 2, dy: 0))
+            // Include the mouse movement consumed by AppKit's window resize gesture.
+            let distance = difference + (difference < 0 ? -4 : 4)
+            edge.click(forDuration: 0.2, thenDragTo: edge.withOffset(CGVector(dx: distance, dy: 0)))
         }
-        XCTAssertEqual(window.frame.width, width, accuracy: 3)
-    }
-
-    private func axMainWindow(_ pid: pid_t) -> AXUIElement? {
-        var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXMainWindowAttribute as CFString, &value)
-                == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
-        return unsafeDowncast(value, to: AXUIElement.self)
+        XCTAssertEqual(window.frame.width, width, accuracy: 1)
     }
 
     @MainActor

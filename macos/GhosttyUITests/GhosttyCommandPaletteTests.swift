@@ -19,6 +19,7 @@ final class GhosttyCommandPaletteTests: GhosttyCustomConfigCase {
         shell-integration = none
         window-save-state = never
         confirm-close-surface = false
+        auto-update = off
         working-directory = \(root.path)
         window-position-x = 18
         window-position-y = 42
@@ -26,6 +27,7 @@ final class GhosttyCommandPaletteTests: GhosttyCustomConfigCase {
         """)
         for language in ["en", "zh-Hans"] {
             let app = try ghosttyApplication(defaultsSuite: "PaneJet.Palette." + UUID().uuidString)
+            app.launchEnvironment["HOME"] = root.path
             app.launchEnvironment["CFFIXED_USER_HOME"] = root.path
             app.launchEnvironment["ZDOTDIR"] = root.path
             app.launchEnvironment["PANEJET_UI_TEST_SSH_CONFIG"] = sshConfig.path
