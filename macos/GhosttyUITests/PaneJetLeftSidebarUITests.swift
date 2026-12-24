@@ -37,7 +37,7 @@ final class PaneJetLeftSidebarUITests: GhosttyCustomConfigCase {
         XCTAssertTrue(tabDivider.waitForExistence(timeout: 5))
         XCTAssertTrue(fileDivider.waitForExistence(timeout: 5))
 
-        resize(window, to: 800)
+        XCTAssertEqual(window.frame.width, 800, accuracy: 1)
         window.textViews.firstMatch.click()
         app.typeKey("d", modifierFlags: .command)
         let left = window.textViews.element(boundBy: 0)
@@ -56,7 +56,7 @@ final class PaneJetLeftSidebarUITests: GhosttyCustomConfigCase {
         XCTAssertTrue(narrow.allSatisfy { $0 >= 20 }, "512 pt: \(narrow)")
         screenshot(window, name: "split-512pt-\(narrow.map(String.init).joined(separator: "-"))-cols")
 
-        resize(window, to: 800)
+        restorePolishWindow(app, window: window)
         XCTAssertTrue(tabDivider.waitForExistence(timeout: 5))
         XCTAssertEqual(tabDivider.value as? String, initialTabs)
         XCTAssertEqual(fileDivider.value as? String, initialFiles)
@@ -70,10 +70,28 @@ final class PaneJetLeftSidebarUITests: GhosttyCustomConfigCase {
         XCTAssertTrue(uneven.allSatisfy { $0 >= 20 }, "512 pt with uneven split: \(uneven)")
         XCTAssertNotEqual(uneven[0], uneven[1])
         screenshot(window, name: "split-512pt-uneven-\(uneven.map(String.init).joined(separator: "-"))-cols")
-        resize(window, to: 800)
+        restorePolishWindow(app, window: window)
         XCTAssertTrue(tabDivider.waitForExistence(timeout: 5))
         XCTAssertTrue(fileDivider.exists)
+        XCTAssertEqual(tabDivider.value as? String, initialTabs)
+        XCTAssertEqual(fileDivider.value as? String, initialFiles)
+        let restored = try [columns(app, in: left), columns(app, in: right)]
+        XCTAssertTrue(restored.allSatisfy { $0 >= 20 }, "Restored 800 pt with uneven split: \(restored)")
+        XCTAssertNotEqual(restored[0], restored[1])
+        screenshot(window, name: "split-800pt-uneven-restored-\(restored.map(String.init).joined(separator: "-"))-cols")
+    }
 
+    @MainActor
+    func testPaletteFocusReturnsToOriginalPaneAndJumpsAcrossTabs() throws {
+        let app = try launchPolishFixture().app
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 8))
+        let left = window.textViews.firstMatch
+        left.click()
+        app.typeKey("d", modifierFlags: .command)
+        let right = window.textViews.element(boundBy: 1)
+        XCTAssertTrue(right.waitForExistence(timeout: 5))
         right.click()
         let quickSearch = openPolishPalette(window)
         quickSearch.typeText("SSH")
@@ -86,11 +104,18 @@ final class PaneJetLeftSidebarUITests: GhosttyCustomConfigCase {
         XCTAssertTrue(address.waitForNonExistence(timeout: 5))
         assertTerminalReceives("returned-to-right", app: app, pane: right)
 
+        let sameTab = openPolishPalette(window)
+        sameTab.typeText("Focus: Shared Fixture")
+        let jumps = window.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Focus: Shared Fixture"))
+        XCTAssertTrue(jumps.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(jumps.count, 1)
+        app.typeKey(.return, modifierFlags: [])
+        assertTerminalReceives("same-tab-jump-to-left", app: app, pane: left)
+
         app.typeKey("t", modifierFlags: .command)
         XCTAssertTrue(right.waitForNonExistence(timeout: 5))
         let command = openPolishPalette(window)
         command.typeText("Focus: Shared Fixture")
-        let jumps = window.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Focus: Shared Fixture"))
         XCTAssertTrue(jumps.firstMatch.waitForExistence(timeout: 5))
         XCTAssertEqual(jumps.count, 2)
         let first = jumps.matching(NSPredicate(format: "label CONTAINS %@", "(Pane 1)")).firstMatch
@@ -236,6 +261,7 @@ final class PaneJetLeftSidebarUITests: GhosttyCustomConfigCase {
         working-directory = \(root.path)
         keybind = ctrl+shift+g=toggle_command_palette
         keybind = ctrl+shift+j=resize_split:left,24
+        keybind = ctrl+shift+k=reset_window_size
         window-width = 99
         window-height = 28
         window-position-x = 90
@@ -256,8 +282,14 @@ final class PaneJetLeftSidebarUITests: GhosttyCustomConfigCase {
     }
 
     @MainActor
+    private func restorePolishWindow(_ app: XCUIApplication, window: XCUIElement) {
+        app.typeKey("k", modifierFlags: [.control, .shift])
+        XCTAssertEqual(window.frame.width, 800, accuracy: 1)
+    }
+
+    @MainActor
     private func resize(_ window: XCUIElement, to width: CGFloat) {
-        for _ in 0..<3 {
+        for _ in 0..<5 {
             let difference = width - window.frame.width
             if abs(difference) <= 1 { break }
             let edge = window.coordinate(withNormalizedOffset: CGVector(dx: 1, dy: 0.5))
@@ -273,7 +305,7 @@ final class PaneJetLeftSidebarUITests: GhosttyCustomConfigCase {
     private func columns(_ app: XCUIApplication, in pane: XCUIElement) throws -> Int {
         let marker = "PANE-\(UUID().uuidString.prefix(6))"
         pane.click()
-        app.typeText("set -- $(stty size); echo \(marker)-$2")
+        app.typeText("clear; set -- $(stty size); echo \(marker)-$2")
         app.typeKey(.return, modifierFlags: [])
         let pattern = "\(marker)-([0-9]+)"
         let appeared = XCTNSPredicateExpectation(
