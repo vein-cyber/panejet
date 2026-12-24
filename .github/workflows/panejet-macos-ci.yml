@@ -1,9 +1,8 @@
 name: PaneJet macOS CI
 
 on:
-  pull_request:
-    branches: [main]
-    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: ['ci/xcode-27-pr17-20261224060627']
 
 permissions: {}
 
@@ -12,56 +11,9 @@ defaults:
     shell: bash
 
 jobs:
-  changes:
-    name: Classify PaneJet PR paths
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    outputs:
-      pages-only: ${{ steps.diff.outputs.pages-only }}
-    steps:
-      - name: Fetch PR history
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-          sparse-checkout: .github/workflows
-
-      - name: Check the complete PR diff
-        id: diff
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          python3 - <<'PY'
-          import os
-          import subprocess
-
-          def git(*args):
-              return subprocess.check_output(["git", *args])
-
-          if git("rev-parse", "--is-shallow-repository").strip() != b"false":
-              raise SystemExit("PR classification requires complete Git history")
-
-          base, head = os.environ["BASE_SHA"], os.environ["HEAD_SHA"]
-          merge_bases = git("merge-base", "--all", base, head).splitlines()
-          if len(merge_bases) != 1:
-              raise SystemExit("Unable to determine a unique PR merge base")
-
-          # Disabling rename detection reports both the old and new paths.
-          paths = git("diff", "--no-relative", "--no-renames", "--name-only", "-z",
-                      merge_bases[0].decode(), head).split(b"\0")[:-1]
-          pages_only = bool(paths) and all(p.startswith(b".github/pages/") for p in paths)
-          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print(f"pages-only={str(pages_only).lower()}", file=output)
-          PY
-
   panejet-macos:
     name: Build and test PaneJet on macOS
-    needs: changes
-    if: needs.changes.outputs.pages-only == 'false'
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 90
     permissions:
       contents: read
@@ -74,7 +26,7 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -85,7 +37,12 @@ jobs:
 
       - name: Verify Xcode
         run: |
+          printf 'ImageOS=%s ImageVersion=%s\n' "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          uname -m
+          sw_vers
+          zig version
           xcodebuild -version
+          xcrun --sdk macosx --show-sdk-version
           xcode_version=$(xcodebuild -version | awk '/Xcode/ { print $2 }')
           IFS=. read -r xcode_major xcode_minor _ <<< "${xcode_version}"
           if (( xcode_major < 26 || (xcode_major == 26 && xcode_minor < 5) )); then
@@ -163,26 +120,3 @@ jobs:
         with:
           name: panejet-macos-ci-logs
           path: ${{ env.CI_LOG_DIR }}
-
-  required:
-    name: PaneJet macOS Build and Unit Tests
-    needs: [changes, panejet-macos]
-    if: always()
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Require classification and the expected macOS result
-        env:
-          CLASSIFICATION: ${{ needs.changes.result }}
-          PAGES_ONLY: ${{ needs.changes.outputs.pages-only }}
-          MACOS_RESULT: ${{ needs.panejet-macos.result }}
-        run: |
-          case "${CLASSIFICATION}:${PAGES_ONLY}:${MACOS_RESULT}" in
-            success:true:skipped) echo 'Static Pages changes only' ;;
-            success:false:success) echo 'macOS build and unit tests passed' ;;
-            *)
-              printf 'Unexpected CI result (classification=%s, pages-only=%s, macOS=%s)\n' \
-                "${CLASSIFICATION}" "${PAGES_ONLY}" "${MACOS_RESULT}" >&2
-              exit 1
-              ;;
-          esac
