@@ -175,10 +175,36 @@ struct TerminalView<ViewModel: TerminalViewModel>: View {
                 forceOpaque: viewModel.isBackgroundOpaque, fallback: appearance))
     }
 
+    private var splitWidthReserve: Double {
+        let tree = viewModel.surfaceTree
+        guard tree.zoomed == nil, let root = tree.root else { return 0 }
+        let padding = ghostty.config.horizontalWindowPadding
+        func reserve(_ node: SplitTree<Ghostty.SurfaceView>.Node) -> (width: Double, horizontal: Bool) {
+            switch node {
+            case .leaf(let surface):
+                let availableCellWidth = surface.cellSize.width
+                let cellWidth = availableCellWidth > 0 ? availableCellWidth : (cellSize?.width ?? 8)
+                return (20 * cellWidth + padding, false)
+            case .split(let split):
+                let left = reserve(split.left)
+                let right = reserve(split.right)
+                if split.direction == .vertical {
+                    return (max(left.width, right.width), left.horizontal || right.horizontal)
+                }
+                // SplitView floors the leading pane to whole points and removes its divider.
+                let ratio = min(max(split.ratio, 0.001), 0.999)
+                return (max((left.width + 1.5) / ratio, (right.width + 0.5) / (1 - ratio)), true)
+            }
+        }
+        let required = reserve(root)
+        return required.horizontal ? ceil(required.width) : 0
+    }
+
     private var terminalAndSidebars: some View {
         TerminalSidebarsLayout(
             tabsVisible: terminalController?.isLeftSidebarVisible == true,
             filesVisible: viewModel.fileBrowserIsShowing,
+            splitReserve: splitWidthReserve,
             tabsPreference: $verticalTabsWidth,
             filesPreference: $fileBrowserWidth,
             tabs: verticalTabsPane,

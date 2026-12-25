@@ -131,6 +131,18 @@ test "c_get: u8" {
     try testing.expectEqual(@as(f32, 24), cval);
 }
 
+test "c_get: window padding" {
+    const testing = std.testing;
+    var config = try Config.default(testing.allocator);
+    defer config.deinit();
+    config.@"window-padding-x" = .{ .top_left = 3, .bottom_right = 7 };
+
+    var padding: Config.WindowPadding.C = undefined;
+    try testing.expect(get(&config, .@"window-padding-x", &padding));
+    try testing.expectEqual(@as(u32, 3), padding.top_left);
+    try testing.expectEqual(@as(u32, 7), padding.bottom_right);
+}
+
 test "c_get: enum" {
     const testing = std.testing;
     const alloc = testing.allocator;

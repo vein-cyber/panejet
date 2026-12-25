@@ -1,6 +1,36 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "%@ (Pane %lld)": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@（窗格 %lld）"
+          }
+        }
+      }
+    },
+    "No Recent Connections": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有最近的连接"
+          }
+        }
+      }
+    },
+    "No Favorite Connections": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有收藏的连接"
+          }
+        }
+      }
+    },
     "This Mac": {
       "localizations": {
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "本机" } }

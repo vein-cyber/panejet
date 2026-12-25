@@ -26,6 +26,12 @@ struct SSHConnectionProfile: Codable, Identifiable {
         return username + "@" + (host.split(separator: "@").last.map(String.init) ?? host)
     }
 
+    func matchesSearch(_ query: String) -> Bool {
+        query.isEmpty || [label, host, destination, group, port].contains {
+            $0.localizedCaseInsensitiveContains(query)
+        }
+    }
+
     func connection(configFile: String?) -> SSHFileConnection {
         let mode = authentication ?? .system
         var options: [String] = []

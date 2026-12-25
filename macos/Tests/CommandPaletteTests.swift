@@ -40,6 +40,17 @@ struct CommandPaletteFilterTests {
         #expect(results == [byTitle, bySubtitle, byDescription])
     }
 
+    @Test func bilingualAliasesFindOneCommand() {
+        let split = CommandOption(title: "向右分屏", symbols: ["⌘", "D"], searchTerms: ["Split Right"]) {}
+        let quickConnect = CommandOption(title: "Quick Connect…", searchTerms: ["快速连接", "SSH"]) {}
+        let options = [split, quickConnect]
+        #expect(options.filteredAndSorted(query: "Split Right") == [split])
+        #expect(options.filteredAndSorted(query: "分屏") == [split])
+        #expect(options.filteredAndSorted(query: "快速连接") == [quickConnect])
+        #expect(options.filteredAndSorted(query: "ssh") == [quickConnect])
+        #expect(split.symbols == ["⌘", "D"])
+    }
+
     /// Options with equal scores keep their original relative order.
     @Test func tiesPreserveOriginalOrder() {
         let first = option(title: "New Window")

@@ -1,6 +1,8 @@
 import SwiftUI
 import GhosttyKit
 
+private let simplifiedChinese = Bundle.main.path(forResource: "zh-Hans", ofType: "lproj").flatMap(Bundle.init(path:))
+
 func sortedTerminalPaletteOptions(_ options: [CommandOption]) -> [CommandOption] {
     options.sorted { lhs, rhs in
         let lhsTitle = lhs.title.replacingOccurrences(of: ":", with: "\t")
@@ -64,7 +66,9 @@ struct TerminalCommandPaletteView: View {
                 // Has to be on queue because onChange happens on a user-interactive
                 // thread and Xcode is mad about this call on that.
                 DispatchQueue.main.async {
-                    surfaceView.window?.makeFirstResponder(surfaceView)
+                    let window = surfaceView.window
+                    guard (window?.windowController as? TerminalController)?.isSSHConnectionsShowing != true else { return }
+                    window?.makeFirstResponder(surfaceView)
                 }
             }
         }
@@ -79,7 +83,7 @@ struct TerminalCommandPaletteView: View {
         // Sort the rest. We replace ":" with a character that sorts before space
         // so that "Foo:" sorts before "Foo Bar:". Use sortKey as a tie-breaker
         // for stable ordering when titles are equal.
-        options.append(contentsOf: sortedTerminalPaletteOptions(jumpOptions + terminalOptions))
+        options.append(contentsOf: sortedTerminalPaletteOptions(jumpOptions + terminalOptions + quickConnectOptions))
         return options
     }
 
@@ -124,60 +128,99 @@ struct TerminalCommandPaletteView: View {
         return options
     }
 
-    /// Custom commands from the command-palette-entry configuration.
+    /// Match the source title as well as the action so custom labels stay intact.
+    private static let menuCommands: [String: (source: String, key: String)] = [
+        "new_tab": ("New Tab", "uTG-Vz-hJU.title"),
+        "new_split:left": ("Split Left", "Ppv-GP-lQU.title"),
+        "new_split:right": ("Split Right", "VUR-Ld-nLx.title"),
+        "new_split:up": ("Split Up", "Ggp-7N-GbX.title"),
+        "new_split:down": ("Split Down", "UDZ-4y-6xL.title"),
+        "prompt_surface_title": ("Change Terminal Title…", "24I-xg-qIq.title"),
+        "prompt_tab_title": ("Change Tab Title…", "iac-lh-Cl7.title"),
+        "goto_split:previous": ("Focus Split: Previous", "Lic-px-1wg.title"),
+        "goto_split:next": ("Focus Split: Next", "bD7-ei-wKU.title"),
+        "goto_split:left": ("Focus Split: Left", "cTK-oy-KuV.title"),
+        "goto_split:right": ("Focus Split: Right", "upj-mc-L7X.title"),
+        "goto_split:up": ("Focus Split: Up", "0yU-hC-8xF.title"),
+        "goto_split:down": ("Focus Split: Down", "QDz-d9-CBr.title"),
+        "close_surface": ("Close Terminal", "DVo-aG-piG.title"),
+        "close_tab:this": ("Close Tab", "Obb-Mk-j8J.title"),
+        "close_window": ("Close Window", "W5w-UZ-crk.title"),
+    ]
+
     private var terminalOptions: [CommandOption] {
-        guard let appDelegate = NSApp.delegate as? AppDelegate else { return [] }
-        return appDelegate.ghostty.config.commandPaletteEntries
-            .filter(\.isSupported)
-            .map { c in
-                let symbols = appDelegate.ghostty.config.keyboardShortcut(for: c.action)?.keyList
-                return CommandOption(
-                    title: c.title,
-                    description: c.description,
-                    symbols: symbols
-                ) {
-                    onAction(c.action)
+        var shownMenuActions = Set<String>()
+        return ghosttyConfig.commandPaletteEntries.filter(\.isSupported).compactMap { command in
+            var title = command.title
+            var searchTerms = [command.sourceTitle]
+            if let menu = Self.menuCommands[command.action], command.sourceTitle == menu.source {
+                guard shownMenuActions.insert(command.action).inserted else { return nil }
+                title = Bundle.main.localizedString(forKey: menu.key, value: title, table: "MainMenu")
+                if let chinese = simplifiedChinese?.localizedString(forKey: menu.key, value: nil, table: "MainMenu") {
+                    searchTerms.append(chinese)
+                }
+                switch command.actionKey {
+                case "prompt_surface_title", "prompt_tab_title": searchTerms.append("改名")
+                case "goto_split": searchTerms.append("聚焦分屏")
+                default: break
                 }
             }
+            return CommandOption(
+                title: title,
+                description: command.description,
+                symbols: ghosttyConfig.keyboardShortcut(for: command.action)?.keyList,
+                searchTerms: searchTerms
+            ) {
+                onAction(command.action)
+            }
+        }
+    }
+
+    private var quickConnectOptions: [CommandOption] {
+        guard let controller = surfaceView.window?.windowController as? TerminalController else { return [] }
+        return [CommandOption(
+            title: String(localized: "Quick Connect…"),
+            leadingIcon: "link",
+            searchTerms: ["Quick Connect", "快速连接", "SSH"]
+        ) { [weak controller, weak surfaceView] in
+            controller?.showSSHConnections(returnFocusTo: surfaceView)
+        }]
     }
 
     /// Commands for jumping to other terminal surfaces.
     private var jumpOptions: [CommandOption] {
-        TerminalController.all.flatMap { controller -> [CommandOption] in
+        var seen: Set<UUID> = [surfaceView.id]
+        typealias Target = (surface: Ghostty.SurfaceView, title: String, color: TerminalTabColor?)
+        let targets = TerminalController.all.flatMap { controller -> [Target] in
             guard let window = controller.window else { return [] }
-
             let color = (window as? TerminalWindow)?.tabColor
-            let displayColor = color != TerminalTabColor.none ? color : nil
-
-            return controller.surfaceTree.map { surface in
-                let terminalTitle = surface.title.isEmpty ? window.title : surface.title
-                let displayTitle: String
-                if let override = controller.titleOverride, !override.isEmpty {
-                    displayTitle = override
-                } else if !terminalTitle.isEmpty {
-                    displayTitle = terminalTitle
-                } else {
-                    displayTitle = String(localized: "Untitled")
-                }
-                let pwd = surface.pwd?.abbreviatedPath
-                let subtitle: String? = if let pwd, !displayTitle.contains(pwd) {
-                    pwd
-                } else {
-                    nil
-                }
-
-                return CommandOption(
-                    title: String(localized: "Focus: \(displayTitle)"),
-                    subtitle: subtitle,
-                    leadingIcon: "rectangle.on.rectangle",
-                    leadingColor: displayColor?.displayColor.map { Color($0) },
-                    sortKey: ObjectIdentifier(surface)
-                ) {
-                    NotificationCenter.default.post(
-                        name: Ghostty.Notification.ghosttyPresentTerminal,
-                        object: surface
-                    )
-                }
+            return controller.surfaceTree.compactMap { surface in
+                guard seen.insert(surface.id).inserted else { return nil }
+                let title = [surface.titleOverride, controller.titleOverride, surface.title, window.title]
+                    .compactMap { $0 }.first { !$0.isEmpty } ?? String(localized: "Untitled")
+                return (surface, title, color)
+            }
+        }
+        let counts = Dictionary(grouping: targets, by: \.title).mapValues(\.count)
+        var occurrences: [String: Int] = [:]
+        return targets.map { surface, title, color in
+            let displayTitle: String
+            if counts[title, default: 0] > 1 {
+                occurrences[title, default: 0] += 1
+                displayTitle = String(localized: "\(title) (Pane \(occurrences[title, default: 0]))")
+            } else {
+                displayTitle = title
+            }
+            let pwd = surface.pwd?.abbreviatedPath
+            return CommandOption(
+                title: String(localized: "Focus: \(displayTitle)"),
+                subtitle: pwd.flatMap { displayTitle.contains($0) ? nil : $0 },
+                leadingIcon: "rectangle.on.rectangle",
+                leadingColor: color?.displayColor.map { Color($0) },
+                sortKey: ObjectIdentifier(surface),
+                searchTerms: ["Focus: \(displayTitle)", "聚焦：\(displayTitle)"]
+            ) {
+                NotificationCenter.default.post(name: Ghostty.Notification.ghosttyPresentTerminal, object: surface)
             }
         }
     }
