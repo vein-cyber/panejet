@@ -15,7 +15,7 @@ so the App rule is necessary even when the summary validates App evidence.
   user only. Keep templates and job files separate from release inputs,
   signing accounts and notary credentials.
 - Keep an Aqua autologin for the standard account `ciuser`. Remove it from
-  the guest's admin group. Leave the guest without network, USB, auxiliary
+  the template's admin group. Leave vm guests without network, USB, auxiliary
   disks, shared folders, profile, apps, clipboard, SSH key or cloud sharing.
   The dispatcher clones the template for a single job and deletes that clone.
 - Install the full offline Xcode at
@@ -32,9 +32,9 @@ so the App rule is necessary even when the summary validates App evidence.
   checkout of a PR or install repo-defined setup hooks on the service host.
 
 The host fetches Git objects without a checkout, packages a shallow bare
-repository and streams it to the clone along with the installed guest
-harness. The guest checks out the requested commit as ciuser. The host checks
-the transfer digest, the guest's exit code and its XCResult evidence. Local
+repository and streams it to the clone along with the installed harness.
+The clone checks out the requested commit as ciuser. The host checks
+the transfer digest, the build exit code and its XCResult evidence. Local
 logs include up to 256 KiB per phase in `ci-logs`. Treat the logs as untrusted
 build output. The harness checks the products and results of the source
 revision under test. Review changes to build scripts, XCTest targets and
@@ -64,7 +64,7 @@ test source as part of PR review.
 3. Set repository Actions variable `PANEJET_OFFLINE_CI_APP_ID` to that
    dedicated App's numeric ID. Verify the positive and negative paths on
    a draft PR. Record the PR head, base, GitHub test merge SHA, App check,
-   Actions summary and build evidence.
+   Actions summary and build evidence from vm guests.
 4. Before merging the migration, add `PaneJet offline macOS evidence`
    to the existing ruleset, pinned to the dedicated App's integration
    ID. Keep the existing Actions context pinned to GitHub Actions (15368)
@@ -92,7 +92,7 @@ success.
 
 Prepare a revert that restores the previous GitHub-hosted workflow. Keep
 the dedicated App check active while the revert PR is validated. After the
-restored workflow passes the existing Actions check on main and validates
-a real PR, remove only the additional App context. Then stop the
+restored workflow is on main and its existing Actions check validates a
+real PR, remove only the additional App context. Then stop the
 dispatcher, remove the webhook and revoke the App installation and key.
 Retain the existing Actions check and its original integration binding.

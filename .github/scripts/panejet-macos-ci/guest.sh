@@ -58,6 +58,7 @@ stage ghosttykit "$tools/zig/zig" build -Doptimize=fast -Demit-macos-app=false \
   "-Dversion-string=$version"
 
 xcode=(-project macos/Ghostty.xcodeproj -scheme Ghostty
+  -derivedDataPath "$work/job/DerivedData"
   -clonedSourcePackagesDirPath "$cache/SourcePackages"
   -disableAutomaticPackageResolution -skipPackageUpdates)
 stage release /usr/bin/xcodebuild "${xcode[@]}" -configuration ReleaseLocal \

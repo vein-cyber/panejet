@@ -1,4 +1,4 @@
-"""Run one fixed Git commit in an offline, disposable PaneJet CI guest."""
+"""Run one fixed Git commit using disposable, offline vm guests."""
 
 import argparse
 import hashlib
@@ -28,6 +28,9 @@ ENV = {
 
 
 def run(*args, timeout=90, **kwargs):
+    if args[0] == PRLCTL:
+        kwargs.setdefault("stdout", subprocess.DEVNULL)
+        kwargs.setdefault("stderr", subprocess.DEVNULL)
     return subprocess.run(args, env=ENV, check=True, timeout=timeout, **kwargs)
 
 
@@ -58,14 +61,14 @@ def require_isolation(vm, directory):
         or advanced["Public SSH keys synchronization"] != "off"
         or advanced["Share host location"] != "off"
     ):
-        raise RuntimeError("Parallels guest failed its isolation preflight")
+        raise RuntimeError("Isolation preflight failed")
 
     hardware = info["Hardware"]
     allowed = {"cpu", "memory", "video", "memory_quota", "hdd0", "sound0"}
     if hardware.keys() != allowed or not (
         Path(hardware["hdd0"]["image"]).resolve().is_relative_to(Path(info["Home"]).resolve())
     ):
-        raise RuntimeError("Unexpected Parallels hardware")
+        raise RuntimeError("Unexpected virtual hardware")
     return info
 
 
@@ -128,13 +131,14 @@ def require_evidence(raw, sha):
 
 
 def build(template, directory, number, sha, *, ref="merge"):
-    if not SHA.fullmatch(sha) or not 0 < number < 2**31:
-        raise ValueError("Expected a PR number and its exact head SHA")
+    if not SHA.fullmatch(sha) or not 0 < number < 2**31 or ref not in ("merge", "head"):
+        raise ValueError("Expected a PR number, ref type and exact commit SHA")
     if require_isolation(template, directory)["State"] != "stopped":
         raise RuntimeError("CI template must be powered off")
 
-    with tempfile.TemporaryDirectory(prefix="job-", dir=directory) as temp:
-        job = Path(temp)
+    job = Path(tempfile.mkdtemp(prefix="job-", dir=directory))
+    preserve_job = False
+    try:
         media = job / "media"
         media.mkdir()
         repo = media / "source.git"
@@ -154,6 +158,9 @@ def build(template, directory, number, sha, *, ref="merge"):
         logs = directory / "ci-logs" / name
         logs.parent.mkdir(mode=0o700, exist_ok=True)
         logs.mkdir(mode=0o700)
+        # A failed clone or cleanup can leave a registered VM. Keep its
+        # files available to the operator until deletion is confirmed.
+        preserve_job = True
         run(PRLCTL, "clone", template, "--name", name, "--dst", job, timeout=300)
         vm = require_isolation(name, job)["ID"]
         try:
@@ -175,6 +182,10 @@ def build(template, directory, number, sha, *, ref="merge"):
             if vm_info(vm)["State"] != "stopped":
                 run(PRLCTL, "stop", vm, "--kill")
             run(PRLCTL, "delete", vm)
+            preserve_job = False
+    finally:
+        if not preserve_job:
+            shutil.rmtree(job)
 
 
 if __name__ == "__main__":
@@ -185,4 +196,9 @@ if __name__ == "__main__":
     parser.add_argument("number", type=int)
     parser.add_argument("sha")
     args = parser.parse_args()
-    print(json.dumps(build(args.template, args.directory, args.number, args.sha, ref=args.ref)))
+    try:
+        print(json.dumps(build(args.template, args.directory, args.number, args.sha, ref=args.ref)))
+    except subprocess.CalledProcessError as error:
+        raise SystemExit(f"Offline CI command failed with exit code {error.returncode}") from None
+    except subprocess.TimeoutExpired:
+        raise SystemExit("Offline CI command timed out") from None

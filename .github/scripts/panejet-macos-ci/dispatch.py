@@ -1,4 +1,4 @@
-"""Receive authenticated PR events and publish results from an offline guest."""
+"""Receive authenticated PR events and publish results from offline vm guests."""
 
 import argparse
 import base64
@@ -6,6 +6,7 @@ import hashlib
 import hmac
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -156,6 +157,10 @@ def event(body):
 
 
 def serve(config):
+    for path in (config.directory, config.key, config.webhook_secret):
+        properties = path.stat()
+        if properties.st_uid != os.getuid() or properties.st_mode & 0o077:
+            raise ValueError(f"Require an owner-only service path: {path}")
     secret = config.webhook_secret.read_bytes().strip()
     if len(secret) < 32:
         raise ValueError("Webhook secret must contain at least 32 bytes")
