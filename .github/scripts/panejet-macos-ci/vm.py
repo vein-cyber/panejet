@@ -100,7 +100,9 @@ def transfer(vm, archive):
                       f"{incoming}/source.tar").split()
     if not checksum or checksum[0] != digest.hexdigest().encode():
         raise RuntimeError("Guest input checksum mismatch")
-    run(PRLCTL, "exec", vm, "/usr/bin/tar", "-xf", f"{incoming}/source.tar", "-C", incoming)
+    run(PRLCTL, "exec", vm, "/usr/bin/tar", "--no-same-owner", "-xf",
+        f"{incoming}/source.tar", "-C", incoming)
+    run(PRLCTL, "exec", vm, "/bin/chmod", "500", f"{incoming}/guest.sh")
     run(PRLCTL, "exec", vm, "/bin/chmod", "-R", "a+rX", f"{incoming}/source.git")
     return incoming
 

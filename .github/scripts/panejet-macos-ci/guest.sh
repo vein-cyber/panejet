@@ -8,7 +8,7 @@ work=/private/var/tmp/panejet-ci
 home=/Users/ciuser
 cache=$home/PaneJetOffline
 tools=/opt/panejet-ci
-developer=$home/Applications/Xcode.app/Contents/Developer
+developer=$tools/root-xcode/Xcode.app/Contents/Developer
 
 [[ $(/usr/bin/id -u) == 0 && $(/usr/bin/uname -m) == arm64 ]]
 [[ $(/usr/bin/stat -f %Su /dev/console) == ciuser ]]
@@ -20,6 +20,8 @@ fi
 /bin/mkdir -m 711 "$work"
 /usr/bin/install -d -m 700 -o ciuser "$work/job"
 /bin/mkdir "$work/logs"
+[[ $(/usr/bin/stat -f %Su "$developer/usr/bin/xcodebuild") == root ]]
+[[ -x "$developer/usr/bin/xcodebuild" ]]
 
 as_ciuser() {
   /bin/launchctl asuser "$uid" /usr/bin/sudo -u ciuser /usr/bin/env -i \

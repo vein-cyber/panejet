@@ -93,14 +93,14 @@ def process(config, number, head, base):
     sha = None
     for _ in range(12):
         pr = current_pr(token, number, head, base)
-        if pr is None:
-            return
+        if pr is None or pr["mergeable"] is False:
+            return False
         sha = pr["merge_commit_sha"]
         if isinstance(sha, str) and SHA.fullmatch(sha) and pr["mergeable"] is True:
             break
         time.sleep(5)
     else:
-        raise RuntimeError("GitHub has not produced a mergeable test commit")
+        return False
 
     commit = api(f"{REPO}/git/commits/{sha}", token)
     if [parent["sha"] for parent in commit["parents"]] != [base, head]:
@@ -108,9 +108,9 @@ def process(config, number, head, base):
 
     binding = f"v1:{REPO_ID}:{number}:{head}:{base}:{sha}"
     check = api(f"{REPO}/check-runs", token, {
-        "name": CHECK_NAME, "head_sha": sha, "external_id": binding, "status": "in_progress",
+        "name": CHECK_NAME, "head_sha": head, "external_id": binding, "status": "in_progress",
     })
-    if check["app"]["id"] != config.app or check["head_sha"] != sha:
+    if check["app"]["id"] != config.app or check["head_sha"] != head:
         raise RuntimeError("Unexpected check publisher or commit")
 
     conclusion = "failure"
@@ -138,6 +138,7 @@ def process(config, number, head, base):
                        "summary": f"PR #{number}\n\nHead: {head}\n\nBase: {base}\n\n"
                                   f"Tested merge commit: {sha}\n\n{summary}"},
         }, method="PATCH")
+    return True
 
 
 def open_prs(token):
@@ -155,10 +156,10 @@ def open_prs(token):
 def existing_check(config, token, number, head, base, sha):
     binding = f"v1:{REPO_ID}:{number}:{head}:{base}:{sha}"
     query = urlencode({"filter": "all", "check_name": CHECK_NAME, "per_page": 100})
-    runs = api(f"{REPO}/commits/{sha}/check-runs?{query}", token)["check_runs"]
+    runs = api(f"{REPO}/commits/{head}/check-runs?{query}", token)["check_runs"]
     matching = [run for run in runs if run["app"]["id"] == config.app
                 and run["name"] == CHECK_NAME and run["external_id"] == binding
-                and run["head_sha"] == sha]
+                and run["head_sha"] == head]
     return max(matching, key=lambda run: run["id"], default=None)
 
 
@@ -199,8 +200,8 @@ def reconcile(config):
 
             # Process one new test commit per invocation. Later invocations
             # discover the remaining PRs independently from GitHub.
-            process(config, number, head, base)
-            return
+            if process(config, number, head, base):
+                return
 
 
 if __name__ == "__main__":

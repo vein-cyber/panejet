@@ -2,8 +2,8 @@
 
 The existing Actions job `PaneJet macOS Build and Unit Tests` remains the
 required Actions summary. It waits for `PaneJet offline macOS evidence` from
-the configured GitHub App on the PR's test merge commit. The check includes
-the repository ID, PR number, head, base and tested SHA. Require the App
+the configured GitHub App on the PR head. The check includes the
+repository ID, PR number, head, base and tested merge SHA. Require the App
 check separately. A job in a PR can use the same name as an Actions summary,
 so the App rule is necessary even when the summary validates App evidence.
 
@@ -18,9 +18,10 @@ so the App rule is necessary even when the summary validates App evidence.
   the template's admin group. Leave vm guests without network, USB, auxiliary
   disks, shared folders, profile, apps, clipboard, SSH key or cloud sharing.
   The dispatcher clones the template for a single job and deletes that clone.
-- Install the full offline Xcode at
-  `/Users/ciuser/Applications/Xcode.app` and select its Developer directory
-  with `xcode-select`. Import the matching Metal component into ciuser's
+- Install the full offline Xcode at `/opt/panejet-ci/root-xcode/Xcode.app`.
+  Copy or extract it as root, with readable files, executable directories
+  and no write access for ciuser. Select its Developer directory with
+  `xcode-select` and import the matching Metal component into ciuser's
   environment while preparing the template. Install Zig 0.17.1 and portable
   gettext at `/opt/panejet-ci/zig` and `/opt/panejet-ci/gettext-portable`
   as root. Populate ciuser's `PaneJetOffline/zig-global` and
@@ -53,6 +54,12 @@ test source as part of PR review.
    call this same command with fixed arguments. It needs no inbound listener
    or repository-provided shell commands.
 
+   Give the scheduler a fixed local wake command. If its command timeout
+   is shorter than a build, have it start an on-demand one-shot host job.
+   The host job owns the dispatch lock and outlives the wake command.
+   Record separate wake and dispatch logs so a scheduler's skipped
+   follow-up does not stand in for evidence that a build passed.
+
    ```sh
    python3 /path/to/installed/dispatch.py \
      --directory '/private/path/to/ci-state' --template TEMPLATE_UUID \
@@ -66,7 +73,9 @@ test source as part of PR review.
 4. Before merging the migration, add `PaneJet offline macOS evidence`
    to the existing ruleset, pinned to the dedicated App's integration
    ID. Keep the existing Actions context pinned to GitHub Actions (15368)
-   and keep enforcement active. Check the merge box and API to confirm
+   and keep enforcement active. Require branches to be up to date so a
+   new base cannot reuse the App result on an unchanged PR head.
+   Check the merge box and API to confirm
    that GitHub evaluates both contexts for a real PR. Resolve any
    mismatch before merging.
 
@@ -93,6 +102,7 @@ success.
 Prepare a revert that restores the previous GitHub-hosted workflow. Keep
 the dedicated App check active while the revert PR is validated. After the
 restored workflow is on main and its existing Actions check validates a
-real PR, remove only the additional App context. Then disable dispatch
-and revoke the App installation and key.
+real PR, remove the additional App context. Restore the previous
+up-to-date setting if you are reverting the entire rollout. Then disable
+dispatch and revoke the App installation and key.
 Retain the existing Actions check and its original integration binding.

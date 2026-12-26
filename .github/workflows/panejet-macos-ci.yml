@@ -65,7 +65,7 @@ jobs:
     permissions:
       checks: read
     steps:
-      - name: Wait for the dedicated PaneJet CI App on the exact test merge commit
+      - name: Verify the dedicated PaneJet CI App's tested merge commit
         env:
           APP_ID: ${{ vars.PANEJET_OFFLINE_CI_APP_ID }}
           GH_TOKEN: ${{ github.token }}
@@ -98,7 +98,7 @@ jobs:
 
           name = "PaneJet offline macOS evidence"
           external = f"v1:1324601074:{pr}:{head}:{base}:{tested}"
-          url = f"https://api.github.com/repos/vein-cyber/panejet/commits/{tested}/check-runs"
+          url = f"https://api.github.com/repos/vein-cyber/panejet/commits/{head}/check-runs"
           request = urllib.request.Request(
               f"{url}?filter=all&per_page=100&check_name=PaneJet%20offline%20macOS%20evidence",
               headers={
@@ -117,7 +117,7 @@ jobs:
               matches = [
                   run for run in runs
                   if run["name"] == name and run["app"]["id"] == int(app)
-                  and run["head_sha"] == tested and run["external_id"] == external
+                  and run["head_sha"] == head and run["external_id"] == external
               ]
               if matches:
                   latest = max(matches, key=lambda run: run["id"])
