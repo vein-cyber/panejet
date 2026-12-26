@@ -47,24 +47,37 @@ test source as part of PR review.
    `vein-cyber/panejet` only. Grant repository Checks write, Contents read,
    and Pull requests read. Disable the webhook. Save the private key as
    an owner-only file on the trusted host.
-2. Run the installed command below under the trusted macOS account. Each
-   invocation checks the current open PRs through GitHub's API and handles
-   one test commit with no existing dedicated App check. Concurrent
-   invocations exit while a job is active. A trusted external scheduler can
-   call this same command with fixed arguments. It needs no inbound listener
-   or repository-provided shell commands.
-
-   Give the scheduler a fixed local wake command. If its command timeout
-   is shorter than a build, have it start an on-demand one-shot host job.
-   The host job owns the dispatch lock and outlives the wake command.
-   Record separate wake and dispatch logs so a scheduler's skipped
-   follow-up does not stand in for evidence that a build passed.
+2. Install an on-demand host job under the trusted macOS account using
+   the fixed command below. Each invocation reads open PRs through
+   GitHub's API, waits briefly for GitHub to produce each test merge commit,
+   and skips revisions that already have a check from the dedicated App.
 
    ```sh
    python3 /path/to/installed/dispatch.py \
      --directory '/private/path/to/ci-state' --template TEMPLATE_UUID \
      --app APP_ID --installation INSTALLATION_ID --key '/private/path/app.pem'
    ```
+
+   On the PaneJet CI Mac, run the installed wake command immediately after
+   creating a PR, reopening one, or pushing new commits to an open PR that
+   targets main.
+
+   ```sh
+   "$HOME/Library/Application Support/PaneJetVerification/installed/panejet-ci-trigger"
+   ```
+
+   Use the same command for a missed trigger or a PR updated elsewhere.
+   It accepts no arguments and records a wake request in a private host
+   queue. The one-shot host job claims that request and owns the dispatch
+   lock. Wakes received during a build coalesce into one follow-up pass,
+   which reads the current PRs again. There is no periodic schedule,
+   inbound listener, or global Git hook. Track results in GitHub's PR
+   checks, then use the installed `dispatcher.log` for host failures.
+
+   On macOS, configure the job with a private launchd `QueueDirectories`
+   directory. The wake command atomically renames a request file into the
+   directory. The job moves the request out of the queue before running
+   the dispatcher, leaving any later request for a follow-up invocation.
 
 3. Set repository Actions variable `PANEJET_OFFLINE_CI_APP_ID` to that
    dedicated App's numeric ID. Verify the positive and negative paths on
@@ -87,9 +100,11 @@ source inputs, a changed ref, absent evidence or failed builds close the
 gate. A change to main can invalidate a previously checked test merge
 commit. Update the PR branch to trigger a run for the current base.
 
-For an unavailable host, run the installed command once the host is healthy.
+For an unavailable host, run the wake command once the host is healthy.
 An open PR without a check is picked up on the next successful invocation.
-If a check already failed, update the PR to request a new test commit.
+If a check already failed, update the PR to request a new test commit
+and run the wake command. If the Actions summary timed out before the App
+result arrived, rerun the summary after confirming the exact tested SHA.
 Check the merge SHA and the App check before relying on a rerun. GitHub
 retains checks on a commit, so an existing
 successful result on the identical test merge commit still describes the

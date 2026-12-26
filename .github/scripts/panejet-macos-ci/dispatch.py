@@ -102,6 +102,18 @@ def process(config, number, head, base):
     else:
         return False
 
+    check = existing_check(config, token, number, head, base, sha)
+    if check is not None:
+        if check["status"] == "in_progress":
+            started = datetime.fromisoformat(check["started_at"].replace("Z", "+00:00"))
+            if (datetime.now(timezone.utc) - started).total_seconds() > 90 * 60:
+                api(f"{REPO}/check-runs/{check['id']}", token, {
+                    "status": "completed", "conclusion": "timed_out",
+                    "output": {"title": "Offline verification timed out",
+                               "summary": "No completed evidence arrived before the deadline."},
+                }, method="PATCH")
+        return False
+
     commit = api(f"{REPO}/git/commits/{sha}", token)
     if [parent["sha"] for parent in commit["parents"]] != [base, head]:
         raise RuntimeError("GitHub test commit does not match both PR parents")
@@ -170,38 +182,25 @@ def reconcile(config):
             raise ValueError(f"Require an owner-only service path: {filename}")
 
     with (config.directory / "dispatch.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return
-
-        token = app_token(config)
-        for pr in open_prs(token):
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        prs = list(open_prs(app_token(config)))
+        error = None
+        for pr in prs:
             number, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
-            sha = pr["merge_commit_sha"]
             if pr["base"]["repo"]["id"] != REPO_ID or pr["base"]["ref"] != "main":
                 continue
             if type(number) is not int or not 0 < number < 2**31:
                 raise ValueError("Invalid GitHub PR number")
-            if not isinstance(sha, str) or any(not SHA.fullmatch(s) for s in (head, base, sha)):
+            if any(not SHA.fullmatch(sha) for sha in (head, base)):
                 continue
 
-            check = existing_check(config, token, number, head, base, sha)
-            if check is not None:
-                if check["status"] == "in_progress":
-                    started = datetime.fromisoformat(check["started_at"].replace("Z", "+00:00"))
-                    if (datetime.now(timezone.utc) - started).total_seconds() > 90 * 60:
-                        api(f"{REPO}/check-runs/{check['id']}", token, {
-                            "status": "completed", "conclusion": "timed_out",
-                            "output": {"title": "Offline verification timed out",
-                                       "summary": "No completed evidence arrived before the deadline."},
-                        }, method="PATCH")
-                continue
-
-            # Process one new test commit per invocation. Later invocations
-            # discover the remaining PRs independently from GitHub.
-            if process(config, number, head, base):
-                return
+            try:
+                process(config, number, head, base)
+            except Exception as exc:
+                error = exc
+                print(f"PR {number} verification failed ({type(exc).__name__})", flush=True)
+        if error is not None:
+            raise RuntimeError("One or more PR checks failed") from error
 
 
 if __name__ == "__main__":
