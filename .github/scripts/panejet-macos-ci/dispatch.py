@@ -1,18 +1,16 @@
-"""Receive authenticated PR events and publish results from offline vm guests."""
+"""Reconcile current GitHub PRs with results from offline vm guests."""
 
 import argparse
 import base64
-import hashlib
-import hmac
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
-import sqlite3
 import subprocess
 import tempfile
-import threading
 import time
+from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from vm import ENV, GIT, REMOTE, SHA, build, output, run
@@ -41,7 +39,7 @@ def api(path, token, data=None, method=None):
         return json.load(result)
 
 
-def app_token(config):
+def app_jwt(config):
     def encode(value):
         return base64.urlsafe_b64encode(value).rstrip(b"=")
 
@@ -52,8 +50,11 @@ def app_token(config):
         ("/usr/bin/openssl", "dgst", "-sha256", "-sign", config.key),
         input=unsigned, stdout=subprocess.PIPE, env=ENV, timeout=15, check=True,
     ).stdout
-    jwt = (unsigned + b"." + encode(signature)).decode()
-    return api(f"/app/installations/{config.installation}/access_tokens", jwt,
+    return (unsigned + b"." + encode(signature)).decode()
+
+
+def app_token(config):
+    return api(f"/app/installations/{config.installation}/access_tokens", app_jwt(config),
                {"repository_ids": [REPO_ID], "permissions": {
                    "checks": "write", "pull_requests": "read", "contents": "read"
                }})["token"]
@@ -86,9 +87,8 @@ def pages_only(directory, base, head):
         return bool(paths) and all(path.startswith(b".github/pages/") for path in paths)
 
 
-def process(config, number, head, base, received):
-    if time.time() - received > 90 * 60:
-        raise TimeoutError("Queued event exceeded its deadline")
+def process(config, number, head, base):
+    deadline = time.monotonic() + 90 * 60
     token = app_token(config)
     sha = None
     for _ in range(12):
@@ -126,7 +126,7 @@ def process(config, number, head, base, received):
         latest = current_pr(token, number, head, base)
         if latest is None or latest["merge_commit_sha"] != sha:
             raise RuntimeError("PR changed before result publication")
-        if time.time() - received > 90 * 60:
+        if time.monotonic() > deadline:
             raise TimeoutError("Job exceeded its deadline")
         summary = evidence
         conclusion = "success"
@@ -140,84 +140,67 @@ def process(config, number, head, base, received):
         }, method="PATCH")
 
 
-def event(body):
-    data = json.loads(body)
-    if data["repository"]["id"] != REPO_ID:
-        return None
-    pr = data["pull_request"]
-    if (data["action"] not in ("opened", "synchronize", "reopened", "edited", "ready_for_review")
-            or pr["base"]["ref"] != "main" or pr["base"]["repo"]["id"] != REPO_ID):
-        return None
-    number, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
-    if type(number) is not int or not 0 < number < 2**31:
-        raise ValueError("Invalid PR number")
-    if not SHA.fullmatch(head) or not SHA.fullmatch(base):
-        raise ValueError("Invalid PR ref")
-    return number, head, base
+def open_prs(token):
+    page = 1
+    while True:
+        query = urlencode({"state": "open", "base": "main", "sort": "updated",
+                           "direction": "asc", "per_page": 100, "page": page})
+        prs = api(f"{REPO}/pulls?{query}", token)
+        yield from prs
+        if len(prs) < 100:
+            return
+        page += 1
 
 
-def serve(config):
-    for path in (config.directory, config.key, config.webhook_secret):
-        properties = path.stat()
+def existing_check(config, token, number, head, base, sha):
+    binding = f"v1:{REPO_ID}:{number}:{head}:{base}:{sha}"
+    query = urlencode({"filter": "all", "check_name": CHECK_NAME, "per_page": 100})
+    runs = api(f"{REPO}/commits/{sha}/check-runs?{query}", token)["check_runs"]
+    matching = [run for run in runs if run["app"]["id"] == config.app
+                and run["name"] == CHECK_NAME and run["external_id"] == binding
+                and run["head_sha"] == sha]
+    return max(matching, key=lambda run: run["id"], default=None)
+
+
+def reconcile(config):
+    for filename in (config.directory, config.key):
+        properties = filename.stat()
         if properties.st_uid != os.getuid() or properties.st_mode & 0o077:
-            raise ValueError(f"Require an owner-only service path: {path}")
-    secret = config.webhook_secret.read_bytes().strip()
-    if len(secret) < 32:
-        raise ValueError("Webhook secret must contain at least 32 bytes")
-    database = config.directory / "dispatch.sqlite3"
-    wake = threading.Event()
-    with sqlite3.connect(database) as db:
-        db.execute("CREATE TABLE IF NOT EXISTS events (digest TEXT PRIMARY KEY, number INTEGER,"
-                   " head TEXT, base TEXT, received REAL, completed INTEGER DEFAULT 0)")
+            raise ValueError(f"Require an owner-only service path: {filename}")
 
-    class Handler(BaseHTTPRequestHandler):
-        def do_POST(self):
-            try:
-                if self.path != "/panejet-ci":
-                    self.send_error(404)
-                    return
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 1024 * 1024:
-                    self.send_error(413)
-                    return
-                self.connection.settimeout(5)
-                body = self.rfile.read(length)
-                supplied = self.headers.get("X-Hub-Signature-256", "")
-                expected = "sha256=" + hmac.new(secret, body, hashlib.sha256).hexdigest()
-                if not hmac.compare_digest(expected, supplied):
-                    self.send_error(403)
-                    return
-                if self.headers.get("X-GitHub-Event") == "pull_request":
-                    job = event(body)
-                    if job is not None:
-                        with sqlite3.connect(database) as db:
-                            db.execute("INSERT OR IGNORE INTO events VALUES (?, ?, ?, ?, ?, 0)",
-                                       (hashlib.sha256(body).hexdigest(), *job, time.time()))
-                        wake.set()
-                self.send_response(202)
-                self.end_headers()
-            except (KeyError, ValueError, TypeError, TimeoutError):
-                self.send_error(400)
+    with (config.directory / "dispatch.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
 
-    def execute():
-        while True:
-            wake.clear()
-            with sqlite3.connect(database) as db:
-                pending = db.execute("SELECT digest, number, head, base, received FROM events"
-                                     " WHERE completed = 0 ORDER BY received LIMIT 1").fetchone()
-            if pending is None:
-                wake.wait()
+        token = app_token(config)
+        for pr in open_prs(token):
+            number, head, base = pr["number"], pr["head"]["sha"], pr["base"]["sha"]
+            sha = pr["merge_commit_sha"]
+            if pr["base"]["repo"]["id"] != REPO_ID or pr["base"]["ref"] != "main":
                 continue
-            digest, *job = pending
-            try:
-                process(config, *job)
-            except Exception as error:
-                print(f"PR {job[0]} job failed: {type(error).__name__}", flush=True)
-            with sqlite3.connect(database) as db:
-                db.execute("UPDATE events SET completed = 1 WHERE digest = ?", (digest,))
+            if type(number) is not int or not 0 < number < 2**31:
+                raise ValueError("Invalid GitHub PR number")
+            if not isinstance(sha, str) or any(not SHA.fullmatch(s) for s in (head, base, sha)):
+                continue
 
-    threading.Thread(target=execute, daemon=True).start()
-    HTTPServer(("127.0.0.1", config.port), Handler).serve_forever()
+            check = existing_check(config, token, number, head, base, sha)
+            if check is not None:
+                if check["status"] == "in_progress":
+                    started = datetime.fromisoformat(check["started_at"].replace("Z", "+00:00"))
+                    if (datetime.now(timezone.utc) - started).total_seconds() > 90 * 60:
+                        api(f"{REPO}/check-runs/{check['id']}", token, {
+                            "status": "completed", "conclusion": "timed_out",
+                            "output": {"title": "Offline verification timed out",
+                                       "summary": "No completed evidence arrived before the deadline."},
+                        }, method="PATCH")
+                continue
+
+            # Process one new test commit per invocation. Later invocations
+            # discover the remaining PRs independently from GitHub.
+            process(config, number, head, base)
+            return
 
 
 if __name__ == "__main__":
@@ -227,6 +210,7 @@ if __name__ == "__main__":
     parser.add_argument("--app", type=int, required=True)
     parser.add_argument("--installation", type=int, required=True)
     parser.add_argument("--key", type=Path, required=True)
-    parser.add_argument("--webhook-secret", type=Path, required=True)
-    parser.add_argument("--port", type=int, default=8765)
-    serve(parser.parse_args())
+    try:
+        reconcile(parser.parse_args())
+    except Exception as error:
+        raise SystemExit(f"Offline verification failed ({type(error).__name__})") from None

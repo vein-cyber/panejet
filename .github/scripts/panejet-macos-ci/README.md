@@ -44,21 +44,19 @@ test source as part of PR review.
 
 1. Register a dedicated GitHub App and install it on
    `vein-cyber/panejet` only. Grant repository Checks write, Contents read,
-   and Pull requests read. Subscribe it to Pull request events. Save the
-   private key and a freshly generated webhook secret as owner-only files
-   on the trusted host.
-2. Provide an approved HTTPS webhook ingress that forwards the original
-   request body and GitHub signature to `http://127.0.0.1:8765/panejet-ci`.
-   Configure the App webhook to use that HTTPS URL and the same secret.
-   Start the listener under the trusted macOS account as a supervised
-   service with the following arguments. It waits on deliveries and uses
-   no scheduled polling.
+   and Pull requests read. Disable the webhook. Save the private key as
+   an owner-only file on the trusted host.
+2. Run the installed command below under the trusted macOS account. Each
+   invocation checks the current open PRs through GitHub's API and handles
+   one test commit with no existing dedicated App check. Concurrent
+   invocations exit while a job is active. A trusted external scheduler can
+   call this same command with fixed arguments. It needs no inbound listener
+   or repository-provided shell commands.
 
    ```sh
    python3 /path/to/installed/dispatch.py \
      --directory '/private/path/to/ci-state' --template TEMPLATE_UUID \
-     --app APP_ID --installation INSTALLATION_ID --key '/private/path/app.pem' \
-     --webhook-secret '/private/path/webhook-secret'
+     --app APP_ID --installation INSTALLATION_ID --key '/private/path/app.pem'
    ```
 
 3. Set repository Actions variable `PANEJET_OFFLINE_CI_APP_ID` to that
@@ -75,14 +73,16 @@ test source as part of PR review.
 A successful Pages classification requires a nonempty three-dot diff
 with paths exclusively under `.github/pages/`. Rename detection is
 disabled so moves across the boundary are included. The host publishes
-that result without starting a VM. PRs with missing events, unsupported
+that result without starting a VM. PRs with no dispatch, unsupported
 source inputs, a changed ref, absent evidence or failed builds close the
 gate. A change to main can invalidate a previously checked test merge
 commit. Update the PR branch to trigger a run for the current base.
 
-For an unavailable host or missed webhook, recover the listener and trigger
-a fresh PR update. Check the delivery log, merge SHA and App check before
-relying on a rerun. GitHub retains checks on a commit, so an existing
+For an unavailable host, run the installed command once the host is healthy.
+An open PR without a check is picked up on the next successful invocation.
+If a check already failed, update the PR to request a new test commit.
+Check the merge SHA and the App check before relying on a rerun. GitHub
+retains checks on a commit, so an existing
 successful result on the identical test merge commit still describes the
 same tested code. A failed or offline run for a different test commit
 cannot use it. Do not use a check from another publisher or manually post
@@ -93,6 +93,6 @@ success.
 Prepare a revert that restores the previous GitHub-hosted workflow. Keep
 the dedicated App check active while the revert PR is validated. After the
 restored workflow is on main and its existing Actions check validates a
-real PR, remove only the additional App context. Then stop the
-dispatcher, remove the webhook and revoke the App installation and key.
+real PR, remove only the additional App context. Then disable dispatch
+and revoke the App installation and key.
 Retain the existing Actions check and its original integration binding.
