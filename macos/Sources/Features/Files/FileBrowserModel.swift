@@ -17,6 +17,7 @@ final class FileBrowserModel: ObservableObject {
         fileprivate let foregroundGroup: Int?
         fileprivate let local: LocalBrowserDirectory?
         fileprivate let remote: SFTPClient?
+        fileprivate let remoteDirectory: BrowserFile?
         var isRemote: Bool { remote != nil }
     }
 
@@ -42,6 +43,12 @@ final class FileBrowserModel: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var transferred: UInt64?
     @Published var error: String?
+    struct InterruptedUpload: Identifiable {
+        let id = UUID()
+        let host: String
+        let path: String
+    }
+    @Published private(set) var interruptedUploads: [InterruptedUpload] = []
     @Published var preview: Preview?
     @Published var showsHidden = false {
         didSet { reconcileSelection() }
@@ -54,6 +61,7 @@ final class FileBrowserModel: ObservableObject {
     private let makeConnection: (SSHFileConnection) throws -> SFTPClient
     private var remote: SFTPClient?
     private var localDirectory: LocalBrowserDirectory?
+    private var listedRemoteDirectory: BrowserFile?
     private var scope = UUID()
     private var surfaceID: UUID?
     private var transferringRemote: SFTPClient?
@@ -225,9 +233,10 @@ final class FileBrowserModel: ObservableObject {
         let resolved: String
         let entries: [BrowserFile]
         let directory: LocalBrowserDirectory?
+        let remoteDirectory: BrowserFile?
         if let remote {
             resolved = try await remote.realpath(location.expandingHome(in: destination))
-            entries = try await remote.list(resolved)
+            (remoteDirectory, entries) = try await remote.listing(resolved)
             directory = nil
         } else {
             resolved = (destination as NSString).expandingTildeInPath
@@ -235,9 +244,11 @@ final class FileBrowserModel: ObservableObject {
             directory = try await local.openDirectory(resolved)
             entries = try await local.list(resolved)
             try directory?.verifyPath()
+            remoteDirectory = nil
         }
         try Task.checkCancellation()
         localDirectory = directory
+        listedRemoteDirectory = remoteDirectory
         path = resolved
         files = entries
         filter = ""
@@ -263,11 +274,12 @@ final class FileBrowserModel: ObservableObject {
             execute {
                 do {
                     let directory = try await client.start()
-                    let entries = try await client.list(directory)
+                    let listing = try await client.listing(directory)
                     try Task.checkCancellation()
                     self.remoteHome = directory
                     self.path = directory
-                    self.files = entries
+                    self.listedRemoteDirectory = listing.directory
+                    self.files = listing.entries
                 } catch {
                     client.cancel()
                     if self.remote === client { self.connectionFailed = true }
@@ -347,13 +359,14 @@ final class FileBrowserModel: ObservableObject {
         if transferringRemote == nil { remote?.cancel() }
         transferringRemote = nil
         remote = nil
+        listedRemoteDirectory = nil
     }
 
     func captureTarget() -> Target? {
         guard canBrowse, !busy, !connectionFailed, localDirectory != nil || remote != nil else { return nil }
         return Target(
             scope: scope, path: path, surfaceID: surfaceID, foregroundGroup: lastRemoteForegroundGroup,
-            local: localDirectory, remote: remote)
+            local: localDirectory, remote: remote, remoteDirectory: listedRemoteDirectory)
     }
 
     func captureItem(_ file: BrowserFile) -> Item? {
@@ -367,7 +380,10 @@ final class FileBrowserModel: ObservableObject {
             } else if BrowserPath.join(target.path, file.name) != file.path {
                 throw FileBrowserError.changedLocation
             }
-            return Item(target: target, file: file, identity: try target.local?.identity(of: file.name))
+            guard try target.local?.identity(of: file.name) == file.localIdentity else {
+                throw FileBrowserError.changedLocation
+            }
+            return Item(target: target, file: file, identity: file.localIdentity)
         } catch {
             self.error = error.localizedDescription
             return nil
@@ -381,10 +397,27 @@ final class FileBrowserModel: ObservableObject {
             item.target.scope == scope && !busy && item.file.kind == .file
     }
 
-    func terminalDropText(for item: Item, surfaceID: UUID, foregroundGroup: Int?) -> String? {
+    func terminalDropText(for item: Item, surfaceID: UUID, foregroundGroup: Int?) async -> String? {
         guard canDropInTerminal(item, surfaceID: surfaceID, foregroundGroup: foregroundGroup),
               !Ghostty.Shell.containsControlCharacters(item.file.path), (try? validate(item)) != nil else { return nil }
+        if let remote = item.target.remote {
+            do {
+                try await remote.verifyTerminalSource(item.file, directory: item.target.remoteDirectory)
+            } catch { return nil }
+            guard canDropInTerminal(item, surfaceID: surfaceID, foregroundGroup: foregroundGroup),
+                  (try? validate(item)) != nil else { return nil }
+        }
         return Ghostty.Shell.escape(item.file.path)
+    }
+
+    func localDragSnapshot(for item: Item) throws -> LocalDragSnapshot {
+        try validate(item)
+        guard let directory = item.target.local, let identity = item.identity else {
+            throw FileBrowserError.changedLocation
+        }
+        let handle = try directory.openFile(item.file.name, matching: identity)
+        defer { try? handle.close() }
+        return try LocalDragSnapshot(file: handle, name: item.file.name)
     }
 
     private func validate(_ target: Target) throws {
@@ -415,11 +448,11 @@ final class FileBrowserModel: ObservableObject {
             execute(transfer: directory ? nil : target.remote) {
                 if let remote = target.remote {
                     if directory {
-                        try await remote.verifyDirectory(target.path)
+                        try await remote.verifyDirectory(target.path, expected: target.remoteDirectory)
                         try Task.checkCancellation()
                         try await remote.makeDirectory(BrowserPath.join(target.path, name))
                     } else {
-                        try await remote.makeFile(name, in: target.path)
+                        try await remote.makeFile(name, in: target.path, expectedDirectory: target.remoteDirectory)
                     }
                 } else if let local = target.local {
                     if directory { try local.makeFolder(name) } else { try await self.local.makeFile(name, in: local) }
@@ -436,7 +469,7 @@ final class FileBrowserModel: ObservableObject {
             let target = item.target
             execute {
                 if let remote = target.remote {
-                    try await remote.verifyDirectory(target.path)
+                    try await remote.verifyDirectory(target.path, expected: target.remoteDirectory)
                     try await remote.verifyEntry(item.file)
                     try Task.checkCancellation()
                     try await remote.rename(item.file.path, to: BrowserPath.join(target.path, name))
@@ -455,12 +488,12 @@ final class FileBrowserModel: ObservableObject {
             let target = item.target
             execute {
                 if let remote = target.remote {
-                    try await remote.verifyDirectory(target.path)
+                    try await remote.verifyDirectory(target.path, expected: target.remoteDirectory)
                     try await remote.verifyEntry(item.file)
                     try Task.checkCancellation()
                     try await remote.remove(item.file)
-                } else if let local = target.local {
-                    try await self.local.trash(item.file.name, in: local, identity: item.identity)
+                } else if let local = target.local, let identity = item.identity {
+                    try await self.local.trash(item.file.name, in: local, identity: identity)
                 }
                 try await self.reload(target)
             }
@@ -486,7 +519,8 @@ final class FileBrowserModel: ObservableObject {
             execute(transfer: target.remote) {
                 self.transferred = 0
                 if let remote = target.remote {
-                    try await remote.upload(input, named: name, to: target.path, progress: self.progressReporter())
+                    try await remote.upload(input, named: name, to: target.path, expectedDirectory: target.remoteDirectory,
+                                            progress: self.progressReporter())
                 } else if let directory = target.local {
                     try await self.local.copy(input, to: directory, name: name, progress: self.progressReporter())
                 }
@@ -510,13 +544,12 @@ final class FileBrowserModel: ObservableObject {
             execute(transfer: target.remote, completion: completion) {
                 self.transferred = 0
                 if let remote = target.remote {
-                    try await remote.verifyDirectory(target.path)
+                    try await remote.verifyDirectory(target.path, expected: target.remoteDirectory)
                     try await remote.verifyEntry(item.file)
                     try await remote.download(
                         item.file.path, to: output, named: name, followsLinks: followsLinks, progress: self.progressReporter())
-                } else if let directory = target.local {
-                    try self.verifyLocalEntry(item, in: directory)
-                    let input = try directory.openFile(item.file.name)
+                } else if let directory = target.local, let identity = item.identity {
+                    let input = try directory.openFile(item.file.name, matching: identity)
                     try await self.local.copy(input, to: output, name: name, progress: self.progressReporter())
                 }
             }
@@ -541,13 +574,18 @@ final class FileBrowserModel: ObservableObject {
         try Task.checkCancellation()
         let entries: [BrowserFile]
         if let remote = target.remote {
-            entries = try await remote.list(target.path)
+            let listing = try await remote.listing(target.path)
+            try Task.checkCancellation()
+            listedRemoteDirectory = listing.directory
+            entries = listing.entries
         } else {
             entries = try await local.list(target.path)
         }
         try Task.checkCancellation()
         files = entries
     }
+
+    func dismissInterruptedUpload(_ id: UUID) { interruptedUploads.removeAll { $0.id == id } }
 
     private func execute(
         transfer: SFTPClient? = nil, completion: (@MainActor @Sendable (Error?) -> Void)? = nil,
@@ -556,6 +594,7 @@ final class FileBrowserModel: ObservableObject {
         guard !busy else { return }
         busy = true
         transferringRemote = transfer
+        let uploadOrigin = remoteHost.map { InterruptedUpload(host: $0, path: path) }
         error = nil
         let id = UUID()
         generation = id
@@ -582,10 +621,17 @@ final class FileBrowserModel: ObservableObject {
                 completion?(nil)
             } catch {
                 completion?(error)
+                let cleanupFailed: Bool
+                if case FileBrowserError.uploadCleanupFailed = error {
+                    cleanupFailed = true
+                    if let uploadOrigin { interruptedUploads.append(uploadOrigin) }
+                } else {
+                    cleanupFailed = false
+                }
                 if generation == id, !(error is CancellationError) {
                     // A promised export reports errors to its receiving app. A source
                     // alert could take focus from the pane the user is now using.
-                    if completion == nil { self.error = error.localizedDescription }
+                    if completion == nil && !cleanupFailed { self.error = error.localizedDescription }
                     if automaticConnection, let failure = error as? FileBrowserError {
                         switch failure {
                         case .disconnected, .timeout, .protocolError, .uploadCleanupFailed: connectionFailed = true

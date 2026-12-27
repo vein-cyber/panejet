@@ -47,6 +47,18 @@ struct FileBrowserView: View {
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 5))
             .padding(.horizontal, 10).padding(.bottom, 6)
             FileBrowserDropArea(model: model) { fileList }
+            if let upload = model.interruptedUploads.first {
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(verbatim: upload.host + ":" + upload.path).fontWeight(.semibold)
+                        .textSelection(.enabled)
+                    Text(verbatim: FileBrowserError.uploadCleanupFailed.localizedDescription)
+                    Button("OK") { model.dismissInterruptedUpload(upload.id) }
+                }
+                .font(.caption)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(8)
+            }
             if model.busy || model.remoteFolderStatus == .awaitingReport || model.hasUnsupportedSSHConnection {
                 Divider()
                 footer
@@ -364,20 +376,20 @@ struct FileBrowserView: View {
         }
         guard let item = model.captureItem(file) else { return nil }
         let writer: any NSPasteboardWriting
-        if item.target.isRemote {
+        let snapshot = item.target.isRemote ? nil : try? model.localDragSnapshot(for: item)
+        if let snapshot { writer = FileBrowserRowInteraction.LocalWriter(url: snapshot.url) } else {
             writer = FileBrowserPromise(model: model, item: item).provider()
-        } else {
-            writer = FileBrowserRowInteraction.LocalWriter(url: URL(fileURLWithPath: file.path))
         }
         let ext = (file.name as NSString).pathExtension
         let icon = NSWorkspace.shared.icon(for: UTType(filenameExtension: ext, conformingTo: .data) ?? .data)
-        return .init(writer: writer, icon: icon, canDropInTerminal: { [weak model] surface in
+        return .init(writer: writer, icon: icon, snapshot: snapshot, canDropInTerminal: { [weak model] surface in
             !surface.processExited && model?.canDropInTerminal(
                 item, surfaceID: surface.id, foregroundGroup: surface.surfaceModel?.foregroundPID) == true
         }, terminalText: { [weak model] surface in
             let group = surface.surfaceModel?.foregroundPID
             guard let model, !surface.processExited,
-                  let text = model.terminalDropText(for: item, surfaceID: surface.id, foregroundGroup: group),
+                  let text = await model.terminalDropText(for: item, surfaceID: surface.id, foregroundGroup: group),
+                  !surface.processExited, surface.surfaceModel?.foregroundPID == group,
                   TerminalSSHDetector.context(foregroundGroup: group, session: surface.sshSession) == model.terminalSSH else {
                 return nil
             }

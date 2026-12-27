@@ -7,13 +7,22 @@ struct BrowserFile: Identifiable, Hashable, Sendable {
     let kind: Kind
     let size: UInt64
     let modificationTime: UInt32?
+    let ownership: UInt64?
+    let permissions: UInt32?
+    let localIdentity: LocalBrowserDirectory.Identity?
 
-    init(path: String, name: String, kind: Kind, size: UInt64, modificationTime: UInt32? = nil) {
+    init(
+        path: String, name: String, kind: Kind, size: UInt64, modificationTime: UInt32? = nil,
+        ownership: UInt64? = nil, permissions: UInt32? = nil, localIdentity: LocalBrowserDirectory.Identity? = nil
+    ) {
         self.path = path
         self.name = name
         self.kind = kind
         self.size = size
         self.modificationTime = modificationTime
+        self.ownership = ownership
+        self.permissions = permissions
+        self.localIdentity = localIdentity
     }
 
     var id: String { path }
@@ -31,9 +40,10 @@ struct BrowserFile: Identifiable, Hashable, Sendable {
     }
 }
 
-enum FileBrowserError: LocalizedError {
+enum FileBrowserError: LocalizedError, Equatable {
     case invalidName, invalidHost, protocolError, disconnected, timeout, notRegularFile, tooManyFiles
     case changedLocation, nameConflict, singleFileRequired, transferType, transferInterrupted, uploadCleanupFailed
+    case trashRestoreFailed(String)
     case server(String)
 
     var errorDescription: String? {
@@ -50,7 +60,10 @@ enum FileBrowserError: LocalizedError {
         case .singleFileRequired: return String(localized: "Choose or drag a single file.")
         case .transferType: return String(localized: "Only regular files can be copied. Folders, links and special files are unsupported.")
         case .transferInterrupted: return String(localized: "The file operation could not start while the file browser was busy.")
-        case .uploadCleanupFailed: return String(localized: "The upload was interrupted. Check the original folder for the file and any hidden upload temporary file.")
+        case .uploadCleanupFailed:
+            return String(localized: "Could not confirm whether the upload finished. Check the original folder for the destination file and any hidden upload temporary file.")
+        case .trashRestoreFailed(let path):
+            return String(localized: "The item could not be restored to its original name. Check the original folder for:") + "\n" + path
         case .server(let detail): return String(localized: "File operation failed:") + "\n" + detail
         }
     }
@@ -122,16 +135,18 @@ actor LocalFileBrowser {
             at: URL(fileURLWithPath: path), includingPropertiesForKeys: nil)
         guard urls.count <= 100_000 else { throw FileBrowserError.tooManyFiles }
         return BrowserFile.sorted(try urls.map { url in
-            let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
+            var info = stat()
+            guard lstat(url.path, &info) == 0 else { throw browserPOSIXError() }
+            let identity = LocalBrowserDirectory.Identity(info)
             let kind: BrowserFile.Kind
-            switch attrs[.type] as? FileAttributeType {
-            case .typeDirectory: kind = .directory
-            case .typeRegular: kind = .file
-            case .typeSymbolicLink: kind = .symbolicLink
+            switch identity.kind {
+            case S_IFDIR: kind = .directory
+            case S_IFREG: kind = .file
+            case S_IFLNK: kind = .symbolicLink
             default: kind = .other
             }
             return BrowserFile(path: url.path, name: url.lastPathComponent, kind: kind,
-                               size: (attrs[.size] as? NSNumber)?.uint64Value ?? 0)
+                               size: UInt64(clamping: info.st_size), localIdentity: identity)
         })
     }
 
@@ -175,11 +190,8 @@ actor LocalFileBrowser {
         try FileManager.default.moveItem(atPath: path, toPath: destination)
     }
 
-    func trash(_ name: String, in directory: LocalBrowserDirectory, identity: LocalBrowserDirectory.Identity?) throws {
-        guard try directory.identity(of: name) == identity else { throw FileBrowserError.changedLocation }
-        try Task.checkCancellation()
-        try FileManager.default.trashItem(
-            at: URL(fileURLWithPath: BrowserPath.join(directory.path, name)), resultingItemURL: nil)
+    func trash(_ name: String, in directory: LocalBrowserDirectory, identity: LocalBrowserDirectory.Identity) throws {
+        try directory.trash(name, matching: identity)
     }
 }
 

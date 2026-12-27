@@ -34,16 +34,32 @@ actor SFTPClient {
         return path
     }
 
-    func verifyDirectory(_ path: String) throws {
-        guard BrowserPath.isAbsoluteNormalized(path), try realpath(path) == path else {
+    @discardableResult
+    func verifyDirectory(_ path: String, expected: BrowserFile? = nil) throws -> BrowserFile {
+        guard BrowserPath.isAbsoluteNormalized(path), try realpath(path) == path,
+              let current = try attributes(path), current.kind == .directory,
+              expected == nil || expected == current else {
             throw FileBrowserError.changedLocation
         }
+        return current
+    }
+
+    func listing(_ path: String) throws -> (directory: BrowserFile, entries: [BrowserFile]) {
+        let directory = try verifyDirectory(path)
+        let entries = try list(path)
+        try verifyDirectory(path, expected: directory)
+        return (directory, entries)
     }
 
     func verifyEntry(_ entry: BrowserFile) throws {
         guard let actual = try attributes(entry.path), sameEntry(entry, actual) else {
             throw FileBrowserError.changedLocation
         }
+    }
+
+    func verifyTerminalSource(_ entry: BrowserFile, directory: BrowserFile?) throws {
+        try verifyDirectory(BrowserPath.parent(entry.path), expected: directory)
+        try verifyEntry(entry)
     }
 
     private func sameEntry(_ expected: BrowserFile, _ actual: BrowserFile) -> Bool {
@@ -151,9 +167,12 @@ actor SFTPClient {
         try upload(input, named: source.lastPathComponent, to: directory, progress: progress)
     }
 
-    func upload(_ input: FileHandle, named name: String, to directory: String, progress: @Sendable (UInt64) -> Void) throws {
+    func upload(
+        _ input: FileHandle, named name: String, to directory: String, expectedDirectory: BrowserFile? = nil,
+        progress: @Sendable (UInt64) -> Void
+    ) throws {
         defer { try? input.close() }
-        try createFile(name, in: directory) { file in
+        try createFile(name, in: directory, expectedDirectory: expectedDirectory) { file in
             var offset: UInt64 = 0
             while let data = try input.read(upToCount: 32_768), !data.isEmpty {
                 try Task.checkCancellation()
@@ -164,17 +183,21 @@ actor SFTPClient {
         }
     }
 
-    func makeFile(_ name: String, in directory: String) throws {
-        try createFile(name, in: directory) { _ in }
+    func makeFile(_ name: String, in directory: String, expectedDirectory: BrowserFile? = nil) throws {
+        try createFile(name, in: directory, expectedDirectory: expectedDirectory) { _ in }
     }
 
-    private func createFile(_ name: String, in directory: String, write: (Data) throws -> Void) throws {
+    private func createFile(
+        _ name: String, in directory: String, expectedDirectory: BrowserFile?, write: (Data) throws -> Void
+    ) throws {
         try BrowserPath.validateName(name)
-        try verifyDirectory(directory)
+        let beforeOpen = try verifyDirectory(directory, expected: expectedDirectory)
+        guard beforeOpen.modificationTime != nil else { throw FileBrowserError.changedLocation }
         try Task.checkCancellation()
         let temporary = BrowserPath.join(directory, ".ghosttycn-upload-" + UUID().uuidString)
         let destination = BrowserPath.join(directory, name)
         guard try attributes(destination) == nil else { throw FileBrowserError.nameConflict }
+        try verifyDirectory(directory, expected: beforeOpen)
         let file: Data
         do {
             file = try handle(3) {
@@ -189,27 +212,55 @@ actor SFTPClient {
             throw FileBrowserError.uploadCleanupFailed // OPEN may have reached the server.
         }
 
-        var closed = false
+        var stagingDirectory: BrowserFile?
+        var closedAttributes: BrowserFile?
         do {
+            // Creating the exclusive file changes directory metadata. Bind the
+            // new state while we can still compare the path to the open handle.
+            let afterOpen = try verifyDirectory(directory)
+            guard beforeOpen.ownership == afterOpen.ownership, beforeOpen.permissions == afterOpen.permissions else {
+                throw FileBrowserError.changedLocation
+            }
+            try verifyStaging(temporary, expected: handleAttributes(file, at: temporary))
+            stagingDirectory = afterOpen
             try write(file)
+            let written = try handleAttributes(file, at: temporary)
+            try verifyStaging(temporary, expected: written)
             try close(file)
-            closed = true
-            try verifyDirectory(directory)
+            closedAttributes = written
+            try verifyDirectory(directory, expected: afterOpen)
+            try verifyStaging(temporary, expected: written)
             try Task.checkCancellation()
-            // SFTP v3 RENAME fails if the destination exists.
+            // v3 has no directory identity or relative directory-handle rename.
+            // These checks reject observable changes. RENAME remains exclusive.
             do { try rename(temporary, to: destination) } catch FileBrowserError.server(let message) {
                 if try attributes(destination) != nil { throw FileBrowserError.nameConflict }
                 throw FileBrowserError.server(message)
             }
         } catch {
-            if !closed { try? close(file) }
+            defer { if closedAttributes == nil { try? close(file) } }
             do {
-                try verifyDirectory(directory)
+                guard let stagingDirectory else { throw FileBrowserError.changedLocation }
+                let expected = try closedAttributes ?? handleAttributes(file, at: temporary)
+                try verifyDirectory(directory, expected: stagingDirectory)
+                try verifyStaging(temporary, expected: expected)
                 try status(request(13) { $0.putString(temporary) })
             } catch {
                 throw FileBrowserError.uploadCleanupFailed
             }
             throw error
+        }
+    }
+
+    private func handleAttributes(_ file: Data, at path: String) throws -> BrowserFile {
+        var response = try request(8) { $0.putBytes(file) }
+        try expect(105, response: &response)
+        return try response.attributes(path: path, name: (path as NSString).lastPathComponent)
+    }
+
+    private func verifyStaging(_ path: String, expected: BrowserFile) throws {
+        guard expected.kind == .file, try attributes(path) == expected else {
+            throw FileBrowserError.changedLocation
         }
     }
 

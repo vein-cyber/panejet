@@ -91,12 +91,22 @@
         }
       }
     },
-    "The upload was interrupted. Check the original folder for the file and any hidden upload temporary file.": {
+    "Could not confirm whether the upload finished. Check the original folder for the destination file and any hidden upload temporary file.": {
       "localizations": {
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "上传中断。请在原文件夹中检查目标文件和隐藏的上传临时文件。"
+            "value": "无法确认上传是否完成。请在原文件夹中检查目标文件和隐藏的上传临时文件。"
+          }
+        }
+      }
+    },
+    "The item could not be restored to its original name. Check the original folder for:": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法恢复原文件名。请在原文件夹中检查以下路径："
           }
         }
       }

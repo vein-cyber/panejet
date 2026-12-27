@@ -97,8 +97,9 @@ struct FileBrowserRowInteraction: NSViewRepresentable {
     struct FileBrowserDrag {
         let writer: any NSPasteboardWriting
         let icon: NSImage
+        let snapshot: LocalDragSnapshot?
         let canDropInTerminal: (Ghostty.SurfaceView) -> Bool
-        let terminalText: (Ghostty.SurfaceView) -> String?
+        let terminalText: (Ghostty.SurfaceView) async -> String?
     }
 
     func makeNSView(context: Context) -> Observer { Observer() }
@@ -114,7 +115,7 @@ struct FileBrowserRowInteraction: NSViewRepresentable {
         var beginDrag: (() -> FileBrowserDrag?)?
         private var activeDrag: FileBrowserDrag?
         private var pressLocation: NSPoint?
-        private var pendingTerminalDrop: (() -> Void)?
+        private var pendingTerminalDrop: (@MainActor () async -> Void)?
         private var appearanceUpdatePending = false
 
         func canDrop(in surface: Ghostty.SurfaceView) -> Bool {
@@ -127,8 +128,10 @@ struct FileBrowserRowInteraction: NSViewRepresentable {
             let responder = window.firstResponder
             pendingTerminalDrop = { [weak surface, weak window, weak responder] in
                 guard let surface, let window, surface.window === window, window.isKeyWindow,
+                      window.firstResponder === responder || window.firstResponder === surface else { return }
+                guard let text = await drag.terminalText(surface), surface.window === window, window.isKeyWindow,
                       window.firstResponder === responder || window.firstResponder === surface,
-                      let text = drag.terminalText(surface), let model = surface.surfaceModel,
+                      let model = surface.surfaceModel,
                       window.makeFirstResponder(surface) else { return }
                 model.pasteText(text)
             }
@@ -203,9 +206,12 @@ struct FileBrowserRowInteraction: NSViewRepresentable {
 
         func draggingSession(_ session: NSDraggingSession, endedAt screenPoint: NSPoint, operation: NSDragOperation) {
             let terminalDrop = pendingTerminalDrop
+            activeDrag?.snapshot?.finish(retainForReceiver: operation == .copy && terminalDrop == nil)
             pendingTerminalDrop = nil
             activeDrag = nil
-            if operation == .copy, let terminalDrop { DispatchQueue.main.async(execute: terminalDrop) }
+            if operation == .copy, let terminalDrop {
+                DispatchQueue.main.async { Task { await terminalDrop() } }
+            }
         }
     }
 }

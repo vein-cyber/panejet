@@ -220,13 +220,16 @@ struct FileBrowserTests {
             model.navigate(files.path)
         }
         try await waitForIdle(model)
-        let target = try #require(model.captureTarget())
+        var target = try #require(model.captureTarget())
 
         model.create("empty.txt", directory: false, in: target)
         try await waitForIdle(model)
         let empty = files.appendingPathComponent("empty.txt")
         #expect(try Data(contentsOf: empty).isEmpty)
         try Data("existing".utf8).write(to: empty)
+        model.refresh()
+        try await waitForIdle(model)
+        target = try #require(model.captureTarget())
         model.create("empty.txt", directory: false, in: target)
         try await waitForIdle(model)
         #expect(model.error == FileBrowserError.nameConflict.localizedDescription)
@@ -236,6 +239,7 @@ struct FileBrowserTests {
 
         model.importFile(source, into: target)
         try await waitForIdle(model)
+        target = try #require(model.captureTarget())
         let copied = files.appendingPathComponent(source.lastPathComponent)
         #expect(try Data(contentsOf: copied) == payload)
         let file = try #require(model.files.first { $0.name == source.lastPathComponent })
@@ -322,7 +326,7 @@ struct FileBrowserTests {
     func terminalDragEscapesPathsAndRequiresTheOriginalForeground(remote: Bool) async throws {
         let root = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }
-        let filename = "a ' & b.txt"
+        let filename = "a ' & ^b~c.txt"
         let unsafeName = "unsafe\nreturn"
         for name in [filename, unsafeName] {
             try Data().write(to: root.appendingPathComponent(name))
@@ -341,16 +345,75 @@ struct FileBrowserTests {
 
         let file = try #require(model.files.first { $0.name == filename })
         let item = try #require(model.captureItem(file))
-        let text = try #require(model.terminalDropText(for: item, surfaceID: surface, foregroundGroup: 101))
-        #expect(text.hasSuffix(#"/a\ \'\ \&\ b.txt"#))
-        #expect(model.terminalDropText(for: item, surfaceID: UUID(), foregroundGroup: 101) == nil)
-        #expect(model.terminalDropText(for: item, surfaceID: surface, foregroundGroup: 102) == nil)
+        let text = try #require(await model.terminalDropText(for: item, surfaceID: surface, foregroundGroup: 101))
+        #expect(text.hasSuffix(#"/a\ \'\ \&\ \^b\~c.txt"#))
+        let shell = Process()
+        shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        shell.arguments = ["-fc", "setopt EXTENDED_GLOB; printf '%s' " + text]
+        let output = Pipe()
+        shell.standardOutput = output
+        try shell.run()
+        let result = output.fileHandleForReading.readDataToEndOfFile()
+        shell.waitUntilExit()
+        #expect(shell.terminationStatus == 0)
+        #expect(String(decoding: result, as: UTF8.self) == file.path)
+        #expect(await model.terminalDropText(for: item, surfaceID: UUID(), foregroundGroup: 101) == nil)
+        #expect(await model.terminalDropText(for: item, surfaceID: surface, foregroundGroup: 102) == nil)
 
         let unsafe = try #require(model.files.first { $0.name == unsafeName })
         #expect(model.captureItem(unsafe) == nil)
 
+        let source = root.appendingPathComponent(filename)
+        try FileManager.default.moveItem(at: source, to: root.appendingPathComponent("moved"))
+        #expect(await model.terminalDropText(for: item, surfaceID: surface, foregroundGroup: 101) == nil)
         model.observeSurface(UUID())
-        #expect(model.terminalDropText(for: item, surfaceID: surface, foregroundGroup: 101) == nil)
+        #expect(await model.terminalDropText(for: item, surfaceID: surface, foregroundGroup: 101) == nil)
+    }
+
+    @MainActor @Test func localDragDoesNotExportAReplacementAndRetainsAStableFileForTheReceiver() async throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("original name.bin")
+        let moved = root.appendingPathComponent("moved.bin")
+        try Data([1, 2, 3]).write(to: source)
+        let model = FileBrowserModel()
+        model.navigate(root.path)
+        try await waitForIdle(model)
+        let file = try #require(model.files.first)
+        let item = try #require(model.captureItem(file))
+        let snapshot = try model.localDragSnapshot(for: item)
+        defer { snapshot.finish(retainForReceiver: false) }
+        try FileManager.default.moveItem(at: source, to: moved)
+        try FileManager.default.createSymbolicLink(at: source, withDestinationURL: moved)
+        #expect(throws: FileBrowserError.self) { try model.localDragSnapshot(for: item) }
+        #expect(model.captureItem(file) == nil)
+        snapshot.finish(retainForReceiver: true)
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(snapshot.url.lastPathComponent == source.lastPathComponent)
+        #expect(try Data(contentsOf: snapshot.url) == Data([1, 2, 3]))
+        snapshot.finish(retainForReceiver: false)
+        #expect(!FileManager.default.fileExists(atPath: snapshot.url.path))
+    }
+
+    @Test func trashMovesTheSelectedItemBeforeCallingTheSystemTrashAPI() throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("original")
+        let trash = root.appendingPathComponent("synthetic-trash")
+        try Data([1]).write(to: source)
+        let directory = try LocalBrowserDirectory(root)
+        let identity = try directory.identity(of: source.lastPathComponent)
+        try directory.trash(source.lastPathComponent, matching: identity) { staged in
+            try Data([2]).write(to: source)
+            #expect(try Data(contentsOf: staged) == Data([1]))
+            try FileManager.default.moveItem(at: staged, to: trash)
+        }
+        #expect(throws: FileBrowserError.self) {
+            try directory.trash(source.lastPathComponent, matching: identity) { _ in Issue.record("Replacement reached Trash") }
+        }
+        #expect(try Data(contentsOf: source) == Data([2]))
+        #expect(try Data(contentsOf: trash) == Data([1]))
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: root.path)) == ["original", "synthetic-trash"])
     }
 
     @MainActor @Test func localDragOffersTheSamePathInBothFileFormats() {
@@ -419,6 +482,98 @@ struct FileBrowserTests {
         }
         #expect(try FileManager.default.contentsOfDirectory(atPath: moved.path).isEmpty)
         #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("copy.bin").path))
+    }
+
+    @Test func remoteUploadRefreshesItsOwnStagingMetadataAndPreservesAReplacementDirectory() async throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = root.appendingPathComponent("original")
+        let moved = root.appendingPathComponent("moved")
+        let source = root.appendingPathComponent("source")
+        let fm = FileManager.default
+        try fm.createDirectory(at: original, withIntermediateDirectories: false)
+        let payload = Data(repeating: 7, count: 128_000)
+        try payload.write(to: source)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_000)], ofItemAtPath: original.path)
+        let client = SFTPClient(transport: try SFTPTransport(
+            executable: "/usr/libexec/sftp-server", arguments: ["-d", original.path]))
+        defer { client.cancel() }
+        let path = try await client.start()
+        let before = try await client.verifyDirectory(path)
+        try await client.upload(regularFile(source.path), named: "first", to: path, expectedDirectory: before) { _ in }
+        #expect(try Data(contentsOf: original.appendingPathComponent("first")) == payload)
+        #expect(try await client.verifyDirectory(path).modificationTime != before.modificationTime)
+
+        let expected = try await client.verifyDirectory(path)
+        await #expect(throws: FileBrowserError.uploadCleanupFailed) {
+            try await client.upload(regularFile(source.path), named: "second", to: path, expectedDirectory: expected) { count in
+                guard count == 32_768 else { return }
+                do {
+                    let temporary = try #require(fm.contentsOfDirectory(atPath: original.path)
+                        .first { $0.hasPrefix(".ghosttycn-upload-") })
+                    try fm.moveItem(at: original, to: moved)
+                    try fm.createDirectory(at: original, withIntermediateDirectories: false)
+                    try Data([8]).write(to: original.appendingPathComponent(temporary))
+                    try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_001)],
+                                         ofItemAtPath: original.path)
+                } catch { Issue.record(error) }
+            }
+        }
+        let replacement = try fm.contentsOfDirectory(at: original, includingPropertiesForKeys: nil)
+        #expect(replacement.count == 1)
+        #expect(try Data(contentsOf: #require(replacement.first)) == Data([8]))
+        #expect(try fm.contentsOfDirectory(atPath: moved.path).contains { $0.hasPrefix(".ghosttycn-upload-") })
+        await #expect(throws: FileBrowserError.changedLocation) {
+            try await client.makeFile("rejected", in: path, expectedDirectory: expected)
+        }
+        #expect(!fm.fileExists(atPath: original.appendingPathComponent("rejected").path))
+    }
+
+    @MainActor @Test func interruptedUploadIsReportedAgainstItsOriginalLocationAfterSwitchingSessions() async throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = root.appendingPathComponent("original")
+        let moved = root.appendingPathComponent("moved")
+        let source = root.appendingPathComponent("source")
+        let fm = FileManager.default
+        try fm.createDirectory(at: original, withIntermediateDirectories: false)
+        try Data().write(to: source)
+        let output = try FileHandle(forWritingTo: source)
+        try output.truncate(atOffset: 256 * 1_024 * 1_024)
+        try output.close()
+        let model = FileBrowserModel { _ in
+            SFTPClient(transport: try SFTPTransport(executable: "/usr/libexec/sftp-server", arguments: ["-d", original.path]))
+        }
+        defer { model.disconnect() }
+        model.observeSurface(UUID())
+        model.observeTerminal(.ssh(SSHFileConnection(host: "original-host")), directory: nil)
+        try await waitForIdle(model)
+        let originalPath = model.path
+        let target = try #require(model.captureTarget())
+        model.importFile(source, into: target)
+        for _ in 0..<1_000 {
+            if try fm.contentsOfDirectory(atPath: original.path).contains(where: { $0.hasPrefix(".ghosttycn-upload-") }) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        _ = try #require(fm.contentsOfDirectory(atPath: original.path).first { $0.hasPrefix(".ghosttycn-upload-") })
+        try fm.moveItem(at: original, to: moved)
+        try fm.createDirectory(at: original, withIntermediateDirectories: false)
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 1_700_000_002)], ofItemAtPath: original.path)
+        model.observeSurface(UUID())
+        model.observeTerminal(.local, directory: root)
+        for _ in 0..<1_000 where model.interruptedUploads.isEmpty {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        let warning = try #require(model.interruptedUploads.first)
+        #expect(warning.host == "original-host")
+        #expect(warning.path == originalPath)
+        #expect(model.terminalSSH == .local)
+        #expect(model.error == nil)
+        #expect(try fm.contentsOfDirectory(atPath: original.path).isEmpty)
+        model.dismissInterruptedUpload(warning.id)
+        #expect(model.interruptedUploads.isEmpty)
     }
 
     /// Exercises real v3 framing/handles, partial reads, EOF and mutations against
