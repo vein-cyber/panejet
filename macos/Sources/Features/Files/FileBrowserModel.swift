@@ -400,9 +400,19 @@ final class FileBrowserModel: ObservableObject {
     func terminalDropText(for item: Item, surfaceID: UUID, foregroundGroup: Int?) async -> String? {
         guard canDropInTerminal(item, surfaceID: surfaceID, foregroundGroup: foregroundGroup),
               !Ghostty.Shell.containsControlCharacters(item.file.path), (try? validate(item)) != nil else { return nil }
-        if let remote = item.target.remote {
+        if item.target.remote != nil {
+            guard case .ssh(let connection) = terminalSSH else { return nil }
             do {
-                try await remote.verifyTerminalSource(item.file, directory: item.target.remoteDirectory)
+                try Task.checkCancellation()
+                // Verification may outlive the active drop. Keep it off the
+                // browser's serialized connection and tear down only this channel.
+                let verifier = try makeConnection(connection)
+                defer { verifier.cancel() }
+                try await withTaskCancellationHandler {
+                    _ = try await verifier.start()
+                    try await verifier.verifyTerminalSource(item.file, directory: item.target.remoteDirectory)
+                } onCancel: { verifier.cancel() }
+                try Task.checkCancellation()
             } catch { return nil }
             guard canDropInTerminal(item, surfaceID: surfaceID, foregroundGroup: foregroundGroup),
                   (try? validate(item)) != nil else { return nil }

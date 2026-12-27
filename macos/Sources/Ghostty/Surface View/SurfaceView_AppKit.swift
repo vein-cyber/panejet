@@ -448,7 +448,7 @@ extension Ghostty {
         }
 
         override func focusDidChange(_ focused: Bool) {
-            if !focused { cancelFileDrop() }
+            if !focused { cancelFileDrop(reason: .focusChanged) }
             guard let surface = self.surface else { return }
             guard self.focused != focused else { return }
             self.focused = focused
@@ -876,65 +876,94 @@ extension Ghostty {
             let isCurrent: (SurfaceView) -> Bool
             let expires: ContinuousClock.Instant
             let deadline: Task<Void, Never>
-            var input: [FileDropInput] = []
-
-            func acceptsInput(in surface: SurfaceView) -> Bool {
-                ContinuousClock.now < expires && isCurrent(surface)
-            }
+            var verification: Task<Void, Never>?
         }
 
+        private var fileDropInput = TerminalFileDropInput<FileDropInput>()
         private var pendingFileDrop: PendingFileDrop?
+        @Published private(set) var fileDropInputPaused = false
 
         /// Reserve input at the drop destination before AppKit returns to its
         /// event loop. Only this responder holds keys while SFTP is in flight.
         func reserveFileDrop(in window: NSWindow, isCurrent: @escaping (SurfaceView) -> Bool) -> UUID? {
-            guard pendingFileDrop == nil, window.makeFirstResponder(self), window.firstResponder === self else { return nil }
+            guard pendingFileDrop == nil, !fileDropInputPaused,
+                  window.makeFirstResponder(self), window.firstResponder === self else { return nil }
             let id = UUID()
             let expires = ContinuousClock.now + .seconds(2)
+            fileDropInput.begin()
             pendingFileDrop = PendingFileDrop(id: id, isCurrent: { [weak window] surface in
                 guard let window else { return false }
                 return surface.window === window && window.isKeyWindow && window.firstResponder === surface &&
                     isCurrent(surface)
             }, expires: expires, deadline: Task { @MainActor [weak self] in
                 do { try await Task.sleep(until: expires, clock: .continuous) } catch { return }
-                self?.cancelFileDrop(id)
+                self?.cancelFileDrop(id, reason: .timedOut)
             })
             return id
         }
 
-        func isFileDropPending(_ id: UUID) -> Bool {
-            guard let pendingFileDrop, pendingFileDrop.id == id else { return false }
-            return pendingFileDrop.acceptsInput(in: self)
+        func verifyFileDrop(_ id: UUID, text: @escaping (SurfaceView) async -> String?) {
+            guard pendingFileDrop?.id == id else { return }
+            pendingFileDrop?.verification = Task { @MainActor [weak self] in
+                // The native drag must finish before any terminal writes.
+                guard let self, !Task.isCancelled, pendingFileDrop?.id == id else { return }
+                finishFileDrop(id, text: await text(self))
+            }
         }
 
-        func cancelFileDrop(_ id: UUID? = nil) {
+        func cancelFileDrop(_ id: UUID? = nil, reason: TerminalFileDropFailure = .cancelled) {
             guard let pendingFileDrop, id == nil || pendingFileDrop.id == id else { return }
+            fileDropInput.fail(reason)
+            pauseFileDropInput()
+        }
+
+        private func stopFileDropVerification() {
+            guard let pendingFileDrop else { return }
             pendingFileDrop.deadline.cancel()
+            pendingFileDrop.verification?.cancel()
             self.pendingFileDrop = nil
         }
 
-        func finishFileDrop(_ id: UUID, text: String?) {
+        private func pauseFileDropInput() {
+            stopFileDropVerification()
+            fileDropInputPaused = true
+        }
+
+        func resumeFileDropInput() {
+            fileDropInput.resume()
+            fileDropInputPaused = false
+            window?.makeFirstResponder(self)
+        }
+
+        private func finishFileDrop(_ id: UUID, text: String?) {
             guard let pending = pendingFileDrop, pending.id == id else { return }
-            cancelFileDrop(id)
-            guard let text, pending.acceptsInput(in: self), let model = surfaceModel else { return }
-            model.pasteText(text)
-            for input in pending.input {
-                guard pending.isCurrent(self) else { break }
-                switch input {
-                case .event(let event) where event.type == .keyDown: keyDown(with: event)
-                case .event(let event) where event.type == .keyUp: keyUp(with: event)
-                case .event(let event): flagsChanged(with: event)
-                case .equivalent(let event): if !performKeyEquivalent(with: event) { keyDown(with: event) }
-                case .text(let text): _ = committedTextAction(GHOSTTY_ACTION_PRESS, text: text)
+            guard ContinuousClock.now < pending.expires else { cancelFileDrop(id, reason: .timedOut); return }
+            guard pending.isCurrent(self), let model = surfaceModel else { cancelFileDrop(id, reason: .focusChanged); return }
+            let output = fileDropInput.finish(path: text)
+            guard fileDropInput.failure == nil else { pauseFileDropInput(); return }
+            stopFileDropVerification()
+            for event in output {
+                guard pending.isCurrent(self) else {
+                    fileDropInput.fail(.focusChanged)
+                    pauseFileDropInput()
+                    break
+                }
+                switch event {
+                case .path(let path): model.pasteText(path)
+                case .input(.event(let event)) where event.type == .keyDown: keyDown(with: event)
+                case .input(.event(let event)) where event.type == .keyUp: keyUp(with: event)
+                case .input(.event(let event)): flagsChanged(with: event)
+                case .input(.equivalent(let event)): if !performKeyEquivalent(with: event) { keyDown(with: event) }
+                case .input(.text(let text)): _ = committedTextAction(GHOSTTY_ACTION_PRESS, text: text)
                 }
             }
         }
 
         private func holdFileDropInput(_ input: FileDropInput) -> Bool {
-            guard let pending = pendingFileDrop else { return false }
-            guard pending.acceptsInput(in: self), pending.input.count < 256 else {
-                cancelFileDrop(pending.id)
-                return true
+            if fileDropInputPaused { return true }
+            if let pending = pendingFileDrop {
+                if ContinuousClock.now >= pending.expires { cancelFileDrop(pending.id, reason: .timedOut) }
+                else if !pending.isCurrent(self) { cancelFileDrop(pending.id, reason: .focusChanged) }
             }
             let keyDown: NSEvent?
             switch input {
@@ -942,12 +971,9 @@ extension Ghostty {
             case .equivalent(let event): keyDown = event
             default: keyDown = nil
             }
-            if keyDown?.keyCode == 53 {
-                cancelFileDrop(pending.id)
-            } else {
-                pendingFileDrop?.input.append(input)
-            }
-            return true
+            let held = fileDropInput.hold(input, escape: keyDown?.keyCode == 53)
+            if fileDropInput.failure != nil { pauseFileDropInput() }
+            return held
         }
 
         override func updateTrackingAreas() {
@@ -1421,10 +1447,15 @@ extension Ghostty {
             // We only care about key down events. It might not even be possible
             // to receive any other event type here.
             guard event.type == .keyDown else { return false }
-            if pendingFileDrop != nil, window?.firstResponder === self, window?.isKeyWindow == true {
-                // Window/app shortcuts must retain their normal focus behavior.
-                if event.modifierFlags.contains(.command) { cancelFileDrop() }
-                else { return holdFileDropInput(.equivalent(event)) }
+            if window?.firstResponder === self, window?.isKeyWindow == true {
+                if event.modifierFlags.contains(.command) {
+                    // Leave application navigation available. A menu action
+                    // must never be deferred and replayed into another pane.
+                    cancelFileDrop()
+                    if fileDropInputPaused { return false }
+                } else if holdFileDropInput(.equivalent(event)) {
+                    return true
+                }
             }
 
             // Only process events if we're focused. Some key events like C-/ macOS
@@ -1767,6 +1798,7 @@ extension Ghostty {
 
         @IBAction func paste(_ sender: Any?) {
             cancelFileDrop()
+            guard !fileDropInputPaused else { return }
             guard let surface = self.surface else { return }
             let action = "paste_from_clipboard"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
@@ -1776,6 +1808,7 @@ extension Ghostty {
 
         @IBAction func pasteAsPlainText(_ sender: Any?) {
             cancelFileDrop()
+            guard !fileDropInputPaused else { return }
             guard let surface = self.surface else { return }
             let action = "paste_from_clipboard"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
@@ -1785,6 +1818,7 @@ extension Ghostty {
 
         @IBAction func pasteSelection(_ sender: Any?) {
             cancelFileDrop()
+            guard !fileDropInputPaused else { return }
             guard let surface = self.surface else { return }
             let action = "paste_from_selection"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {

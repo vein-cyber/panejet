@@ -5,6 +5,93 @@ import Testing
 @testable import Ghostty
 
 struct FileBrowserTests {
+    @Test func successfulTerminalDropEmitsThePathBeforeTheQueuedKeysOnce() {
+        var input = TerminalFileDropInput<String>()
+        input.begin()
+        let held = [input.hold("x"), input.hold("\r")]
+        #expect(held == [true, true])
+        let output = input.finish(path: "/original")
+        #expect(output.count == 3)
+        guard output.count == 3 else { return }
+        guard case .path("/original") = output[0], case .input("x") = output[1], case .input("\r") = output[2] else {
+            Issue.record("The verified path must be sent before the buffered keys")
+            return
+        }
+        let duplicate = input.finish(path: "/original")
+        let heldAfterSuccess = input.hold("y")
+        #expect(duplicate.isEmpty)
+        #expect(!heldAfterSuccess)
+    }
+
+    @Test(arguments: [
+        TerminalFileDropFailure.sourceChanged, .timedOut, .tooMuchInput, .cancelled, .focusChanged,
+    ])
+    func failedTerminalDropBlocksReturnUntilExplicitRecovery(reason: TerminalFileDropFailure) {
+        var input = TerminalFileDropInput<String>()
+        input.begin()
+        let held = [input.hold("x"), input.hold("\r")]
+        #expect(held == [true, true])
+        switch reason {
+        case .sourceChanged:
+            let output = input.finish(path: nil)
+            #expect(output.isEmpty)
+        case .timedOut, .focusChanged:
+            input.fail(reason)
+        case .tooMuchInput:
+            let overflow = (0..<255).map { _ in input.hold("x") }
+            #expect(overflow.allSatisfy { $0 })
+        case .cancelled:
+            let escapeHeld = input.hold("\u{1b}", escape: true)
+            #expect(escapeHeld)
+        }
+        #expect(input.failure == reason)
+        let returnHeld = input.hold("\r")
+        let late = input.finish(path: "/late")
+        #expect(returnHeld)
+        #expect(late.isEmpty)
+        // A different pane never receives the cancelled input.
+        var other = TerminalFileDropInput<String>()
+        let heldInOtherPane = other.hold("z")
+        #expect(!heldInOtherPane)
+        input.resume()
+        #expect(input.failure == nil)
+        let returnHeldAfterResume = input.hold("\r")
+        #expect(!returnHeldAfterResume)
+    }
+
+    @MainActor @Test func cancelledTerminalVerificationLeavesTheBrowserConnectionAvailable() async throws {
+        let directory = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try Data().write(to: directory.appendingPathComponent("source"))
+        var connections = 0
+        let model = FileBrowserModel { _ in
+            connections += 1
+            if connections == 2 {
+                return SFTPClient(transport: try SFTPTransport(executable: "/bin/sleep", arguments: ["30"]))
+            }
+            return SFTPClient(transport: try SFTPTransport(
+                executable: "/usr/libexec/sftp-server", arguments: ["-d", directory.path]))
+        }
+        defer { model.disconnect() }
+        let surface = UUID()
+        model.observeSurface(surface)
+        model.observeTerminal(.ssh(SSHFileConnection(host: "fixture")), directory: nil, foregroundGroup: 1)
+        try await waitForIdle(model)
+        let file = try #require(model.files.first)
+        let item = try #require(model.captureItem(file))
+        let verification = Task { await model.terminalDropText(for: item, surfaceID: surface, foregroundGroup: 1) }
+        for _ in 0..<100 where connections < 2 { try await Task.sleep(for: .milliseconds(1)) }
+        #expect(connections == 2)
+        verification.cancel()
+        let cancelledAt = ContinuousClock.now
+        #expect(await verification.value == nil)
+        #expect(cancelledAt.duration(to: .now) < .seconds(2))
+        model.refresh()
+        try await waitForIdle(model)
+        #expect(model.files.map(\.name) == ["source"])
+        #expect(connections == 2)
+    }
+
     @Test func directoryTitlesAndHomeAbbreviationsRespectPathBoundaries() {
         let home = "/Users/demo"
         let root = FileBrowserLocation(path: home + "/", homeDirectory: home)

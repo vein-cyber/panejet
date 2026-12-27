@@ -111,6 +111,26 @@
         }
       }
     },
+    "File drop stopped. Any buffered input was discarded. Review the command line before resuming.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件拖放已停止。等待期间的输入已丢弃。恢复输入前请先检查命令行。"
+          }
+        }
+      }
+    },
+    "Resume Terminal Input": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复终端输入"
+          }
+        }
+      }
+    },
     "This Mac": {
       "localizations": {
         "zh-Hans": { "stringUnit": { "state": "translated", "value": "本机" } }

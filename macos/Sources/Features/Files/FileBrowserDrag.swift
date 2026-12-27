@@ -2,6 +2,48 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum TerminalFileDropFailure: Equatable {
+    case cancelled, timedOut, tooMuchInput, sourceChanged, focusChanged
+}
+
+struct TerminalFileDropInput<Input> {
+    enum Output {
+        case path(String)
+        case input(Input)
+    }
+
+    private var pending: [Input]?
+    private(set) var failure: TerminalFileDropFailure?
+
+    mutating func begin() { pending = [] }
+
+    mutating func hold(_ input: Input, escape: Bool = false) -> Bool {
+        if failure != nil { return true }
+        guard let count = pending?.count else { return false }
+        if escape { fail(.cancelled) }
+        else if count >= 256 { fail(.tooMuchInput) }
+        else { pending?.append(input) }
+        return true
+    }
+
+    mutating func finish(path: String?) -> [Output] {
+        guard let pending else { return [] }
+        guard let path else {
+            fail(.sourceChanged)
+            return []
+        }
+        self.pending = nil
+        return [.path(path)] + pending.map(Output.input)
+    }
+
+    mutating func fail(_ failure: TerminalFileDropFailure) {
+        pending = nil
+        self.failure = failure
+    }
+
+    mutating func resume() { failure = nil }
+}
+
 /// Register a native ancestor of the list as the Finder drop destination.
 struct FileBrowserDropArea<Content: View>: NSViewRepresentable {
     let model: FileBrowserModel
@@ -131,12 +173,7 @@ struct FileBrowserRowInteraction: NSViewRepresentable {
                     surface?.cancelFileDrop(id)
                     return
                 }
-                DispatchQueue.main.async { [weak surface] in
-                    Task { @MainActor in
-                        guard let surface, surface.isFileDropPending(id) else { return }
-                        surface.finishFileDrop(id, text: await drag.terminalText(surface))
-                    }
-                }
+                surface?.verifyFileDrop(id, text: drag.terminalText)
             }
             return true
         }

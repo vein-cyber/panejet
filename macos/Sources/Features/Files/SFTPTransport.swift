@@ -46,6 +46,7 @@ final class SFTPTransport: @unchecked Sendable {
 
     func cancel() {
         lock.lock()
+        guard !cancelled else { lock.unlock(); return }
         cancelled = true
         if process.isRunning { process.terminate() }
         lock.unlock()
