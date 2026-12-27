@@ -19,6 +19,8 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         let finder: String
         let localFiles: String
         let remoteFiles: String
+        let delayLstat: String
+        let lstatTiming: String
     }
 
     @MainActor
@@ -467,10 +469,22 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
 
             // Immediately drag the same row again without resetting the window.
             app.activate()
+            let rowPoint = paneRow.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5))
+            rowPoint.click() // The file list owns keyboard focus before the drop.
             let terminal = pane.textViews.firstMatch
             let terminalDrop = terminal.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
-            try dragAcrossApps(from: paneRow.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5)), to: terminalDrop)
-            app.typeKey("x", modifierFlags: [])
+            if ssh {
+                let request = try JSONSerialization.data(withJSONObject: ["path": source.path, "seconds": 0.8])
+                try request.write(to: URL(fileURLWithPath: fixture.delayLstat), options: .atomic)
+            }
+            var markerTime: TimeInterval?
+            try dragAcrossApps(from: rowPoint, to: terminalDrop) { events in
+                markerTime = Date().timeIntervalSince1970
+                for keyDown in [true, false] {
+                    let key = try XCTUnwrap(CGEvent(keyboardEventSource: events, virtualKey: 7, keyDown: keyDown))
+                    key.post(tap: .cghidEventTap)
+                }
+            }
             let pathWithInput = outgoing + "x"
             let inserted = NSPredicate { _, _ in
                 let screen = (terminal.value as? String ?? "").replacingOccurrences(of: "\n", with: "")
@@ -478,6 +492,15 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
             }
             XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: inserted, object: nil)], timeout: 5),
                            .completed, "The drop should insert one path and leave terminal input focused.")
+            if ssh {
+                let records = try String(contentsOfFile: fixture.lstatTiming, encoding: .utf8).split(separator: "\n")
+                let finished = try XCTUnwrap(try records.reversed().lazy.compactMap { line -> TimeInterval? in
+                    let record = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+                    guard record?["event"] as? String == "finished" else { return nil }
+                    return record?["time"] as? TimeInterval
+                }.first)
+                XCTAssertLessThan(try XCTUnwrap(markerTime), finished)
+            }
             app.typeKey("u", modifierFlags: .control)
 
             finder.activate()
@@ -527,7 +550,9 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
     /// Deliver a continuous mouse gesture to WindowServer. The ordinary
     /// element gesture targets one app's automation session.
     @MainActor
-    private func dragAcrossApps(from source: XCUICoordinate, to target: XCUICoordinate) throws {
+    private func dragAcrossApps(
+        from source: XCUICoordinate, to target: XCUICoordinate, afterRelease: (CGEventSource) throws -> Void = { _ in }
+    ) throws {
         let start = source.screenPoint
         let finish = target.screenPoint
         let events = try XCTUnwrap(CGEventSource(stateID: .hidSystemState))
@@ -543,7 +568,8 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         try post(.mouseMoved, at: start)
         Thread.sleep(forTimeInterval: 0.15)
         try post(.leftMouseDown, at: start)
-        defer { try? post(.leftMouseUp, at: finish) }
+        var released = false
+        defer { if !released { try? post(.leftMouseUp, at: finish) } }
         Thread.sleep(forTimeInterval: 0.15)
         for step in 1...42 {
             let t = CGFloat(step) / 42
@@ -553,6 +579,9 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
             Thread.sleep(forTimeInterval: 0.02)
         }
         Thread.sleep(forTimeInterval: 0.55)
+        try post(.leftMouseUp, at: finish)
+        released = true
+        try afterRelease(events)
     }
 
     private func assertBytes(_ data: Data, at url: URL, file: StaticString = #filePath, line: UInt = #line) {
