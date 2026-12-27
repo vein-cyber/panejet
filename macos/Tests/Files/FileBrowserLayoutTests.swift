@@ -6,6 +6,42 @@ import Testing
 @MainActor
 @Suite(.serialized) // Native windows share AppKit focus and field-editor state.
 struct FileBrowserLayoutTests {
+    @Test func serviceAndExternalDropCannotCrossAPausedTerminalInputSession() async throws {
+        var input = TerminalFileDropInput<String>()
+        var delivered: [String] = []
+        func request() -> TerminalExternalInputRequest? {
+            guard let permit = input.externalInputPermit else { return nil }
+            return TerminalExternalInputRequest(permit: permit) { input.externalInputPermit }
+        }
+        func service(for request: TerminalExternalInputRequest) -> Ghostty.SurfaceView.ServicesRequestor {
+            Ghostty.SurfaceView.ServicesRequestor(request: request, read: { board in
+                guard let text = board.string(forType: .string) else { return false }
+                delivered.append(text)
+                return true
+            }, write: { _, _ in false })
+        }
+
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        board.setString("service-marker", forType: .string)
+        let oldRequest = try #require(request())
+        let oldService = service(for: oldRequest)
+        oldRequest.enqueue { delivered.append("stale-drop-marker") }
+        input.begin()
+        input.fail(.sourceChanged)
+        #expect(request() == nil)
+        #expect(!oldService.readSelection(from: board))
+        input.resume()
+        #expect(!oldService.readSelection(from: board))
+        let newRequest = try #require(request())
+        #expect(service(for: newRequest).readSelection(from: board))
+        newRequest.enqueue { delivered.append("fresh-drop-marker") }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(delivered == ["service-marker", "fresh-drop-marker"])
+    }
+
     @Test func compactPathOpensAnEditorAndReturnNavigatesWhileEscapeCancels() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("GhosttyCN-Path-Editor-" + UUID().uuidString)
         let child = root.appendingPathComponent("child folder")

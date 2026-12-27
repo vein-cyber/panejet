@@ -313,6 +313,7 @@ extension Ghostty {
             list: Bool
         ) -> ghostty_clipboard_read_result_e {
             let surfaceView = self.surfaceUserdata(from: userdata)
+            guard let permit = surfaceView.externalInputPermit else { return GHOSTTY_CLIPBOARD_READ_UNAVAILABLE }
             guard let surface = surfaceView.surface else {
                 return GHOSTTY_CLIPBOARD_READ_UNSUPPORTED
             }
@@ -344,6 +345,7 @@ extension Ghostty {
             if contents.isEmpty && !list {
                 return GHOSTTY_CLIPBOARD_READ_UNAVAILABLE
             }
+            guard surfaceView.externalInputPermit == permit else { return GHOSTTY_CLIPBOARD_READ_UNAVAILABLE }
 
             completeClipboardRequest(
                 surface,
@@ -364,6 +366,16 @@ extension Ghostty {
             guard let kind = Ghostty.ClipboardRequest.from(request: request) else {
                 ghostty_surface_deny_clipboard_request(surface, state)
                 return
+            }
+            let pastePermit: UUID?
+            if case .paste = kind {
+                guard let permit = surfaceView.externalInputPermit else {
+                    ghostty_surface_deny_clipboard_request(surface, state)
+                    return
+                }
+                pastePermit = permit
+            } else {
+                pastePermit = nil
             }
             let c = confirm.pointee
 
@@ -406,7 +418,7 @@ extension Ghostty {
                 previewImage: previewImage
             ) { surfaceView, confirmed, remember in
                 guard let surface = surfaceView.surface else { return }
-                if confirmed {
+                if confirmed && (pastePermit == nil || surfaceView.externalInputPermit == pastePermit) {
                     completeClipboardRequest(
                         surface,
                         contents: reps,

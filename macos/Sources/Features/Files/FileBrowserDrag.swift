@@ -6,7 +6,23 @@ enum TerminalFileDropFailure: Equatable {
     case cancelled, timedOut, tooMuchInput, sourceChanged, focusChanged
 }
 
+@MainActor
+struct TerminalExternalInputRequest {
+    let permit: UUID
+    let currentPermit: () -> UUID?
+
+    var isCurrent: Bool { currentPermit() == permit }
+
+    func enqueue(_ deliver: @escaping () -> Void) {
+        DispatchQueue.main.async {
+            guard isCurrent else { return }
+            deliver()
+        }
+    }
+}
+
 struct TerminalFileDropInput<Input> {
+    enum SubmitKey: UInt16, CaseIterable { case returnKey = 36, keypadEnter = 76 }
     enum Output {
         case path(String)
         case input(Input)
@@ -14,8 +30,21 @@ struct TerminalFileDropInput<Input> {
 
     private var pending: [Input]?
     private(set) var failure: TerminalFileDropFailure?
+    private var generation = UUID()
+    private var needsNewPress: Set<SubmitKey> = []
 
-    mutating func begin() { pending = [] }
+    var externalInputPermit: UUID? { pending == nil && failure == nil ? generation : nil }
+
+    mutating func begin() {
+        generation = UUID()
+        pending = []
+    }
+
+    mutating func rejectsRepeatedSubmit(_ key: SubmitKey, isRepeat: Bool) -> Bool {
+        if isRepeat { return needsNewPress.contains(key) }
+        if failure == nil { needsNewPress.remove(key) }
+        return false
+    }
 
     mutating func hold(_ input: Input, escape: Bool = false) -> Bool {
         if failure != nil { return true }
@@ -37,8 +66,10 @@ struct TerminalFileDropInput<Input> {
     }
 
     mutating func fail(_ failure: TerminalFileDropFailure) {
+        generation = UUID()
         pending = nil
         self.failure = failure
+        needsNewPress = Set(SubmitKey.allCases)
     }
 
     mutating func resume() { failure = nil }

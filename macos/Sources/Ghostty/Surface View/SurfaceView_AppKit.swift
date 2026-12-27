@@ -882,6 +882,11 @@ extension Ghostty {
         private var fileDropInput = TerminalFileDropInput<FileDropInput>()
         private var pendingFileDrop: PendingFileDrop?
         @Published private(set) var fileDropInputPaused = false
+        var externalInputPermit: UUID? { fileDropInput.externalInputPermit }
+        private var externalInputRequest: TerminalExternalInputRequest? {
+            guard let permit = externalInputPermit else { return nil }
+            return TerminalExternalInputRequest(permit: permit) { [weak self] in self?.externalInputPermit }
+        }
 
         /// Reserve input at the drop destination before AppKit returns to its
         /// event loop. Only this responder holds keys while SFTP is in flight.
@@ -960,20 +965,26 @@ extension Ghostty {
         }
 
         private func holdFileDropInput(_ input: FileDropInput) -> Bool {
-            if fileDropInputPaused { return true }
             if let pending = pendingFileDrop {
                 if ContinuousClock.now >= pending.expires { cancelFileDrop(pending.id, reason: .timedOut) }
                 else if !pending.isCurrent(self) { cancelFileDrop(pending.id, reason: .focusChanged) }
             }
+            if fileDropInputPaused { return true }
             let keyDown: NSEvent?
             switch input {
             case .event(let event) where event.type == .keyDown: keyDown = event
             case .equivalent(let event): keyDown = event
             default: keyDown = nil
             }
+            if let keyDown, rejectsOldSubmit(keyDown) { return true }
             let held = fileDropInput.hold(input, escape: keyDown?.keyCode == 53)
             if fileDropInput.failure != nil { pauseFileDropInput() }
             return held
+        }
+
+        private func rejectsOldSubmit(_ event: NSEvent) -> Bool {
+            guard let key = TerminalFileDropInput<FileDropInput>.SubmitKey(rawValue: event.keyCode) else { return false }
+            return fileDropInput.rejectsRepeatedSubmit(key, isRepeat: event.isARepeat)
         }
 
         override func updateTrackingAreas() {
@@ -1448,6 +1459,7 @@ extension Ghostty {
             // to receive any other event type here.
             guard event.type == .keyDown else { return false }
             if window?.firstResponder === self, window?.isKeyWindow == true {
+                if event.isARepeat, rejectsOldSubmit(event) { return true }
                 if event.modifierFlags.contains(.command) {
                     // Leave application navigation available. A menu action
                     // must never be deferred and replayed into another pane.
@@ -1797,8 +1809,7 @@ extension Ghostty {
         }
 
         @IBAction func paste(_ sender: Any?) {
-            cancelFileDrop()
-            guard !fileDropInputPaused else { return }
+            guard externalInputPermit != nil else { return }
             guard let surface = self.surface else { return }
             let action = "paste_from_clipboard"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
@@ -1807,8 +1818,7 @@ extension Ghostty {
         }
 
         @IBAction func pasteAsPlainText(_ sender: Any?) {
-            cancelFileDrop()
-            guard !fileDropInputPaused else { return }
+            guard externalInputPermit != nil else { return }
             guard let surface = self.surface else { return }
             let action = "paste_from_clipboard"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
@@ -1817,8 +1827,7 @@ extension Ghostty {
         }
 
         @IBAction func pasteSelection(_ sender: Any?) {
-            cancelFileDrop()
-            guard !fileDropInputPaused else { return }
+            guard externalInputPermit != nil else { return }
             guard let surface = self.surface else { return }
             let action = "paste_from_selection"
             if !ghostty_surface_binding_action(surface, action, UInt(action.lengthOfBytes(using: .utf8))) {
@@ -2337,6 +2346,31 @@ extension Ghostty.SurfaceView: NSTextInputClient {
 
 // https://developer.apple.com/library/archive/documentation/Cocoa/Conceptual/SysServices/Articles/using.html
 extension Ghostty.SurfaceView: NSServicesMenuRequestor {
+    /// A Service can return data after this view has paused and resumed input.
+    @MainActor
+    final class ServicesRequestor: NSObject, @preconcurrency NSServicesMenuRequestor {
+        let request: TerminalExternalInputRequest
+        let read: (NSPasteboard) -> Bool
+        let write: (NSPasteboard, [NSPasteboard.PasteboardType]) -> Bool
+
+        init(
+            request: TerminalExternalInputRequest, read: @escaping (NSPasteboard) -> Bool,
+            write: @escaping (NSPasteboard, [NSPasteboard.PasteboardType]) -> Bool
+        ) {
+            self.request = request
+            self.read = read
+            self.write = write
+        }
+
+        func readSelection(from pboard: NSPasteboard) -> Bool {
+            request.isCurrent && read(pboard)
+        }
+
+        func writeSelection(to pboard: NSPasteboard, types: [NSPasteboard.PasteboardType]) -> Bool {
+            write(pboard, types)
+        }
+    }
+
     override func validRequestor(
         forSendType sendType: NSPasteboard.PasteboardType?,
         returnType: NSPasteboard.PasteboardType?
@@ -2374,6 +2408,11 @@ extension Ghostty.SurfaceView: NSServicesMenuRequestor {
                 }
             }
 
+            if returnType != nil {
+                guard let request = externalInputRequest else { return nil }
+                return ServicesRequestor(request: request, read: { [weak self] in self?.readSelection(from: $0) ?? false },
+                                         write: { [weak self] in self?.writeSelection(to: $0, types: $1) ?? false })
+            }
             return self
         }
 
@@ -2397,16 +2436,10 @@ extension Ghostty.SurfaceView: NSServicesMenuRequestor {
     }
 
     func readSelection(from pboard: NSPasteboard) -> Bool {
-        guard let surface = self.surface else { return false }
+        guard let request = externalInputRequest, let surface = surfaceModel else { return false }
         guard let str = pboard.getOpinionatedStringContents() else { return false }
-
-        let len = str.utf8CString.count
-        if len == 0 { return true }
-        str.withCString { ptr in
-            // len includes the null terminator so we do len - 1
-            ghostty_surface_text(surface, ptr, UInt(len - 1))
-        }
-
+        guard request.isCurrent else { return false }
+        surface.sendText(str)
         return true
     }
 }
@@ -2451,6 +2484,7 @@ extension Ghostty.SurfaceView {
     ]
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        guard externalInputPermit != nil else { return [] }
         if let source = sender.draggingSource as? FileBrowserRowInteraction.Observer {
             return source.canDrop(in: self) ? .copy : []
         }
@@ -2468,23 +2502,17 @@ extension Ghostty.SurfaceView {
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        guard let request = externalInputRequest else { return false }
         if let source = sender.draggingSource as? FileBrowserRowInteraction.Observer {
             return source.acceptDrop(in: self)
         }
-        let pb = sender.draggingPasteboard
-
-        let content = pb.getOpinionatedStringContents()
-
-        if let content {
-            DispatchQueue.main.async {
-                // Dropped text is untrusted, so it goes through the same
-                // paste protection as a clipboard paste.
-                self.surfaceModel?.pasteText(content)
-            }
-            return true
+        guard let content = sender.draggingPasteboard.getOpinionatedStringContents() else { return false }
+        guard request.isCurrent else { return false }
+        request.enqueue { [weak self] in
+            // External text uses the same protection as a clipboard paste.
+            self?.surfaceModel?.pasteText(content)
         }
-
-        return false
+        return true
     }
 }
 

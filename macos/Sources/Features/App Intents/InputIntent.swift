@@ -31,13 +31,15 @@ struct InputTextIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
+        let permit = terminal.surfaceView?.externalInputPermit
         guard await requestIntentPermission() else {
             throw GhosttyIntentError.permissionDenied
         }
 
-        guard let surface = terminal.surfaceModel else {
+        guard let view = terminal.surfaceView, let surface = view.surfaceModel else {
             throw GhosttyIntentError.surfaceNotFound
         }
+        guard let permit, view.externalInputPermit == permit else { throw GhosttyIntentError.inputPaused }
 
         surface.sendText(text)
         return .result()
@@ -83,13 +85,15 @@ struct KeyEventIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
+        let permit = terminal.surfaceView?.externalInputPermit
         guard await requestIntentPermission() else {
             throw GhosttyIntentError.permissionDenied
         }
 
-        guard let surface = terminal.surfaceModel else {
+        guard let view = terminal.surfaceView, let surface = view.surfaceModel else {
             throw GhosttyIntentError.surfaceNotFound
         }
+        guard let permit, view.externalInputPermit == permit else { throw GhosttyIntentError.inputPaused }
 
         // Convert KeyEventMods array to Ghostty.Input.Mods
         let ghosttyMods = mods.reduce(Ghostty.Input.Mods()) { result, mod in

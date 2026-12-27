@@ -59,6 +59,24 @@ struct FileBrowserTests {
         #expect(!returnHeldAfterResume)
     }
 
+    @Test(arguments: TerminalFileDropInput<String>.SubmitKey.allCases)
+    func onlyANewPressReenablesReturnAfterRecovery(key: TerminalFileDropInput<String>.SubmitKey) {
+        var input = TerminalFileDropInput<String>()
+        input.begin()
+        let originalPressRejected = input.rejectsRepeatedSubmit(key, isRepeat: false)
+        #expect(!originalPressRejected)
+        input.fail(.sourceChanged)
+        let repeatDuringPauseRejected = input.rejectsRepeatedSubmit(key, isRepeat: true)
+        #expect(repeatDuringPauseRejected)
+        input.resume()
+        let repeatAfterResumeRejected = input.rejectsRepeatedSubmit(key, isRepeat: true)
+        let newPressRejected = input.rejectsRepeatedSubmit(key, isRepeat: false)
+        let newRepeatRejected = input.rejectsRepeatedSubmit(key, isRepeat: true)
+        #expect(repeatAfterResumeRejected)
+        #expect(!newPressRejected)
+        #expect(!newRepeatRejected)
+    }
+
     @MainActor @Test func cancelledTerminalVerificationLeavesTheBrowserConnectionAvailable() async throws {
         let directory = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: directory) }

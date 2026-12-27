@@ -121,6 +121,16 @@
         }
       }
     },
+    "Terminal input is paused for a file drop.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件拖放期间已暂停终端输入。"
+          }
+        }
+      }
+    },
     "Resume Terminal Input": {
       "localizations": {
         "zh-Hans": {
