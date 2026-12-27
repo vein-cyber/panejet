@@ -425,6 +425,7 @@ struct FileBrowserLayoutTests {
         let menu = try #require(table.menu(for: event))
         menu.update()
         let titles = menu.items.filter { !$0.isSeparatorItem }.map(\.title)
+        #expect(titles.contains(String(localized: "New file")))
         #expect(titles.contains(String(localized: "New folder")))
         #expect(titles.contains(String(localized: "Upload file")) == remote)
         #expect(!titles.contains(String(localized: "Rename")))

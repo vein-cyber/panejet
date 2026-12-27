@@ -163,7 +163,11 @@ struct SFTPPacket {
         let size = flags & 1 != 0 ? try uint64() : 0
         if flags & 2 != 0 { _ = try uint64() } // uid, gid
         let permissions = flags & 4 != 0 ? try uint32() : 0
-        if flags & 8 != 0 { _ = try uint64() } // atime, mtime
+        var modificationTime: UInt32?
+        if flags & 8 != 0 {
+            _ = try uint32() // atime changes during ordinary reads.
+            modificationTime = try uint32()
+        }
         if flags & 0x8000_0000 != 0 {
             let count = try uint32()
             guard count <= 1024 else { throw FileBrowserError.protocolError }
@@ -176,6 +180,6 @@ struct SFTPPacket {
         case 0xa000: kind = .symbolicLink
         default: kind = .other
         }
-        return BrowserFile(path: path, name: name, kind: kind, size: size)
+        return BrowserFile(path: path, name: name, kind: kind, size: size, modificationTime: modificationTime)
     }
 }

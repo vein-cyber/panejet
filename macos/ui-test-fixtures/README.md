@@ -25,3 +25,23 @@ exercise the bundled Zsh directory hook, certificate and password authentication
 and authentication failure. Inherited SSH connections must reject an unknown host
 key even if the fixture configuration specifies `accept-new`. Other remote shells
 and real network hosts are outside this fixture's coverage.
+
+To exercise the file browser through Finder, start a fresh fixture in a dedicated
+graphical login. The test opens the synthetic Finder folder and a separate Debug
+window. Keep enough screen space for both windows and let the wrapper manage the
+input source. The Finder case skips if macOS denies pointer injection to the test
+runner. In that case open the fixture's `finder` folder and drag in both directions
+using the fixture's `localFiles` and `remoteFiles` directories.
+
+```sh
+TEST_RUNNER_PANEJET_SSH_FIXTURE=/private/tmp/panejet-ssh-EXAMPLE/fixture.json \
+TEST_RUNNER_PANEJET_FINDER_TESTS=1 \
+  panejet-ui-test -parallel-testing-enabled NO \
+  -only-testing:GhosttyUITests/PaneJetSSHConnectionUITests/testFinderCopiesBothWaysWithLocalAndSSHFiles \
+  -only-testing:GhosttyUITests/PaneJetSSHConnectionUITests/testNewFileAndDeleteConfirmationStayInFileList
+```
+
+The fixture creates separate local, remote and Finder folders with deterministic
+binary files. The tests check copied bytes, refusal to overwrite, an injected
+remote commit failure, empty files and cancellation of the delete confirmation.
+Restart the fixture between Finder runs so its synthetic destinations are empty.

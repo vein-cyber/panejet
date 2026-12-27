@@ -11,6 +11,36 @@
         }
       }
     },
+    "An item with that name already exists.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已有同名项目。"
+          }
+        }
+      }
+    },
+    "Choose or drag a single file.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请选择或拖入一个文件。"
+          }
+        }
+      }
+    },
+    "New file": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建文件"
+          }
+        }
+      }
+    },
     "No Recent Connections": {
       "localizations": {
         "zh-Hans": {
@@ -27,6 +57,46 @@
           "stringUnit": {
             "state": "translated",
             "value": "没有收藏的连接"
+          }
+        }
+      }
+    },
+    "Only regular files can be copied. Folders, links and special files are unsupported.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只能复制普通文件，不支持文件夹、链接或特殊文件。"
+          }
+        }
+      }
+    },
+    "The file operation could not start while the file browser was busy.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件栏正在处理其他操作，请稍后重试。"
+          }
+        }
+      }
+    },
+    "The original folder or connection changed. Start the operation again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原文件夹或连接已变更。请重新发起操作。"
+          }
+        }
+      }
+    },
+    "The upload was interrupted. Check the original folder for the file and any hidden upload temporary file.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "上传中断。请在原文件夹中检查目标文件和隐藏的上传临时文件。"
           }
         }
       }

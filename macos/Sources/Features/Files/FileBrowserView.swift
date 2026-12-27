@@ -1,5 +1,5 @@
-import SwiftUI
 import UniformTypeIdentifiers
+import SwiftUI
 
 /// A native, opt-in companion to the terminal. Navigating here never sends shell input.
 struct FileBrowserView: View {
@@ -7,10 +7,21 @@ struct FileBrowserView: View {
     @ObservedObject var model: FileBrowserModel
     private var closeWithoutTitlebar: (() -> Void)?
     @FocusState private var pathFocused: Bool
-    @State private var namedFile: BrowserFile?
-    @State private var naming = false
+    private enum NameAction {
+        case create(FileBrowserModel.Target, directory: Bool)
+        case rename(FileBrowserModel.Item)
+
+        var title: LocalizedStringKey {
+            switch self {
+            case .create(_, let directory): directory ? "New folder" : "New file"
+            case .rename: "Rename"
+            }
+        }
+    }
+
+    @State private var nameAction: NameAction?
     @State private var name = ""
-    @State private var removing: BrowserFile?
+    @State private var removing: FileBrowserModel.Item?
     @State private var showsRemoteIntegration = false
     @State private var showsManualFallback = false
     @AppStorage(FileBrowserPreferences.showsHiddenKey) private var showsHidden = false
@@ -35,50 +46,7 @@ struct FileBrowserView: View {
             .padding(.horizontal, 7).frame(height: 24)
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 5))
             .padding(.horizontal, 10).padding(.bottom, 6)
-            List(model.visibleFiles, selection: $model.selectedFileID) { file in
-                HStack(spacing: 6) {
-                    Image(systemName: icon(file)).symbolRenderingMode(.monochrome)
-                        .font(.system(size: 13, weight: .regular)).frame(width: 16)
-                        .foregroundStyle(appearance?.secondaryText ?? Color(nsColor: .secondaryLabelColor))
-                    Text(verbatim: file.name).lineLimit(1).truncationMode(.middle)
-                        .font(.system(size: 13, weight: .regular))
-                        .foregroundStyle(appearance?.text ?? Color(nsColor: .labelColor))
-                    Spacer(minLength: 0)
-                    if let size = file.displayedSize {
-                        Text(verbatim: size)
-                            .font(.system(size: 11, weight: .regular)).foregroundStyle(appearance?.secondaryText ?? Color(nsColor: .secondaryLabelColor))
-                    }
-                }
-                .frame(minHeight: 24)
-                .contentShape(Rectangle())
-                .background(FileBrowserRowSelectionStyle())
-                .accessibilityElement(children: .combine)
-                .accessibilityAction { model.activateFiles([file.id]) }
-                .listRowBackground(
-                    RoundedRectangle(cornerRadius: 5)
-                        .fill(model.selectedFileID == file.id ? appearance?.selection ?? Color.primary.opacity(0.12) : .clear))
-                .listRowSeparator(.hidden)
-                .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-                .tag(file.id)
-            }
-            .contextMenu(forSelectionType: BrowserFile.ID.self) { ids in
-                if ids.isEmpty {
-                    Button("New folder") { namedFile = nil; name = ""; naming = true }
-                        .disabled(model.busy || !model.canBrowse)
-                    if model.remoteHost != nil {
-                        Button("Upload file") { upload() }.disabled(model.busy || !model.canBrowse)
-                    }
-                } else if ids.count == 1, let file = model.visibleFiles.first(where: { ids.contains($0.id) }) {
-                    contextMenu(file)
-                }
-            } primaryAction: { model.activateFiles($0) }
-            .listStyle(.plain).scrollContentBackground(.hidden).disabled(model.busy)
-            .environment(\.defaultMinListRowHeight, 24)
-            .overlay {
-                if model.visibleFiles.isEmpty && !model.busy {
-                    Text("No files to display").foregroundStyle(.secondary).padding(8).allowsHitTesting(false)
-                }
-            }
+            FileBrowserDropArea(model: model) { fileList }
             if model.busy || model.remoteFolderStatus == .awaitingReport || model.hasUnsupportedSSHConnection {
                 Divider()
                 footer
@@ -88,7 +56,9 @@ struct FileBrowserView: View {
         .onChange(of: showsHidden) { model.showsHidden = $0 }
         .onChange(of: model.isEditingPath) { pathFocused = $0 }
         .onChange(of: pathFocused) { if !$0, model.isEditingPath { model.cancelEditingPath() } }
-        .sheet(isPresented: $naming) { nameForm }
+        .sheet(isPresented: Binding(
+            get: { nameAction != nil }, set: { if !$0 { nameAction = nil } })
+        ) { if let nameAction { nameForm(nameAction) } }
         .sheet(isPresented: $showsRemoteIntegration) { remoteIntegrationForm }
         .sheet(item: $model.preview) { preview in previewSheet(preview) }
         .alert("File operation failed", isPresented: Binding(
@@ -100,17 +70,71 @@ struct FileBrowserView: View {
             get: { removing != nil }, set: { if !$0 { removing = nil } })
         ) {
             Button("Cancel", role: .cancel) { removing = nil }
-            Button(LocalizedStringKey(model.remoteHost == nil ? "Move to Trash" : "Delete item"), role: .destructive) {
-                if let file = removing { model.remove(file) }
+            Button(LocalizedStringKey(removing?.target.isRemote == true ? "Delete item" : "Move to Trash"), role: .destructive) {
+                if let removing { model.remove(removing) }
                 removing = nil
             }
         } message: {
-            VStack {
-                Text(verbatim: removing?.name ?? "")
-                Text(LocalizedStringKey(model.remoteHost == nil ? "The item will be moved to the Trash." :
-                     "Remote deletion is permanent. Folders must be empty."))
+            let detail = removing?.target.isRemote == true ?
+                String(localized: "Remote deletion is permanent. Folders must be empty.") :
+                String(localized: "The item will be moved to the Trash.")
+            Text(verbatim: (removing?.file.name ?? "") + "\n\n" + detail)
+        }
+    }
+
+    private var fileList: some View {
+        List(model.visibleFiles, selection: $model.selectedFileID) { file in
+            HStack(spacing: 6) {
+                Image(systemName: icon(file)).symbolRenderingMode(.monochrome)
+                    .font(.system(size: 13, weight: .regular)).frame(width: 16)
+                    .foregroundStyle(appearance?.secondaryText ?? Color(nsColor: .secondaryLabelColor))
+                Text(verbatim: file.name).lineLimit(1).truncationMode(.middle)
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(appearance?.text ?? Color(nsColor: .labelColor))
+                Spacer(minLength: 0)
+                if let size = file.displayedSize {
+                    Text(verbatim: size)
+                        .font(.system(size: 11, weight: .regular)).foregroundStyle(appearance?.secondaryText ?? Color(nsColor: .secondaryLabelColor))
+                }
+            }
+            .frame(minHeight: 24)
+            .contentShape(Rectangle())
+            .overlay {
+                FileBrowserRowInteraction(click: { count in
+                    model.selectedFileID = file.id
+                    if count == 2 { model.activateFiles([file.id]) }
+                }, beginDrag: { beginDrag(file) })
+                    .accessibilityHidden(true)
+            }
+            .accessibilityElement(children: .combine)
+            .accessibilityAction { model.activateFiles([file.id]) }
+            .listRowBackground(
+                RoundedRectangle(cornerRadius: 5)
+                    .fill(model.selectedFileID == file.id ? appearance?.selection ?? Color.primary.opacity(0.12) : .clear))
+            .listRowSeparator(.hidden)
+            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+            .tag(file.id)
+        }
+        .contextMenu(forSelectionType: BrowserFile.ID.self) { ids in
+            if ids.isEmpty {
+                Button("New file") { startCreating(directory: false) }.disabled(model.busy || !model.canBrowse)
+                Button("New folder") { startCreating(directory: true) }.disabled(model.busy || !model.canBrowse)
+                if model.remoteHost != nil {
+                    Button("Upload file") { upload() }.disabled(model.busy || !model.canBrowse)
+                }
+            } else if ids.count == 1, let file = model.visibleFiles.first(where: { ids.contains($0.id) }) {
+                contextMenu(file)
+            }
+        } primaryAction: { model.activateFiles($0) }
+        .listStyle(.plain).scrollContentBackground(.hidden).disabled(model.busy)
+        .environment(\.defaultMinListRowHeight, 24)
+        .overlay {
+            if model.visibleFiles.isEmpty && !model.busy {
+                Text("No files to display").foregroundStyle(.secondary).padding(8).allowsHitTesting(false)
             }
         }
+        .background(FileBrowserListKeys(action: handleListKey))
+        .accessibilityIdentifier("fileBrowserList")
     }
 
     private var locationBar: some View {
@@ -214,18 +238,17 @@ struct FileBrowserView: View {
         Button(LocalizedStringKey(file.isDirectory ? "Open folder" : file.kind == .symbolicLink ? "Open linked item" : "Preview file")) {
             model.showPreview(file)
         }
-        Button("Copy path") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(file.path, forType: .string)
-        }
+        Button("Copy path") { copyPath(file) }
         if model.remoteHost == nil {
             Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: file.path)]) }
         } else if file.kind == .file || file.kind == .symbolicLink {
             Button("Download file") { download(file) }
         }
         Divider()
-        Button("Rename") { namedFile = file; name = file.name; naming = true }
-        Button(LocalizedStringKey(model.remoteHost == nil ? "Move to Trash" : "Delete item")) { removing = file }
+        Button("Rename") { startRenaming(file) }
+        Button(LocalizedStringKey(model.remoteHost == nil ? "Move to Trash" : "Delete item")) {
+            removing = model.captureItem(file)
+        }
     }
 
     private var remoteIntegrationForm: some View {
@@ -257,16 +280,31 @@ struct FileBrowserView: View {
             .onDisappear { showsManualFallback = false }
     }
 
-    private var nameForm: some View {
+    private func startCreating(directory: Bool) {
+        guard let target = model.captureTarget() else { return }
+        name = ""
+        nameAction = .create(target, directory: directory)
+    }
+
+    private func startRenaming(_ file: BrowserFile) {
+        guard let item = model.captureItem(file) else { return }
+        name = file.name
+        nameAction = .rename(item)
+    }
+
+    private func nameForm(_ action: NameAction) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            Text(LocalizedStringKey(namedFile == nil ? "New folder" : "Rename")).font(.headline)
-            TextField("Name", text: $name)
+            Text(action.title).font(.headline)
+            TextField("Name", text: $name).accessibilityIdentifier("fileBrowserName")
             HStack {
                 Spacer()
-                Button("Cancel") { naming = false }.keyboardShortcut(.cancelAction)
+                Button("Cancel") { nameAction = nil }.keyboardShortcut(.cancelAction)
                 Button("Save") {
-                    naming = false
-                    if let file = namedFile { model.rename(file, name: name) } else { model.makeDirectory(name) }
+                    nameAction = nil
+                    switch action {
+                    case .create(let target, let directory): model.create(name, directory: directory, in: target)
+                    case .rename(let item): model.rename(item, name: name)
+                    }
                 }.keyboardShortcut(.defaultAction).disabled(name.isEmpty)
             }
         }.padding(20).frame(width: 340)
@@ -300,20 +338,72 @@ struct FileBrowserView: View {
     }
 
     private func upload() {
+        guard let target = model.captureTarget() else { return }
         let panel = NSOpenPanel()
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.begin { result in
-            if result == .OK, let url = panel.url { model.upload(url) }
+            if result == .OK, let url = panel.url { model.importFile(url, into: target) }
         }
     }
 
     private func download(_ file: BrowserFile) {
+        guard let item = model.captureItem(file) else { return }
         let panel = NSSavePanel()
         panel.nameFieldStringValue = file.name
         panel.canCreateDirectories = true
         panel.begin { result in
-            if result == .OK, let url = panel.url { model.download(file, to: url) }
+            if result == .OK, let url = panel.url { model.exportFile(item, to: url, followsLinks: true) }
         }
     }
+    private func beginDrag(_ file: BrowserFile) -> FileBrowserRowInteraction.FileBrowserDrag? {
+        guard !model.busy, model.canBrowse else { return nil }
+        guard file.kind == .file else {
+            model.error = FileBrowserError.transferType.localizedDescription
+            return nil
+        }
+        guard let item = model.captureItem(file) else { return nil }
+        let writer: any NSPasteboardWriting
+        if item.target.isRemote {
+            writer = FileBrowserPromise(model: model, item: item).provider()
+        } else {
+            writer = FileBrowserRowInteraction.LocalWriter(url: URL(fileURLWithPath: file.path))
+        }
+        let ext = (file.name as NSString).pathExtension
+        let icon = NSWorkspace.shared.icon(for: UTType(filenameExtension: ext, conformingTo: .data) ?? .data)
+        return .init(writer: writer, icon: icon, canDropInTerminal: { [weak model] surface in
+            !surface.processExited && model?.canDropInTerminal(
+                item, surfaceID: surface.id, foregroundGroup: surface.surfaceModel?.foregroundPID) == true
+        }, terminalText: { [weak model] surface in
+            let group = surface.surfaceModel?.foregroundPID
+            guard let model, !surface.processExited,
+                  let text = model.terminalDropText(for: item, surfaceID: surface.id, foregroundGroup: group),
+                  TerminalSSHDetector.context(foregroundGroup: group, session: surface.sshSession) == model.terminalSSH else {
+                return nil
+            }
+            return text
+        })
+    }
+
+    private func copyPath(_ file: BrowserFile) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(file.path, forType: .string)
+    }
+
+    private func handleListKey(_ event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        let key = event.charactersIgnoringModifiers?.lowercased()
+        if flags == .command, key == "r", model.canRefresh { model.refresh(); return true }
+        guard !model.busy, model.canBrowse else { return false }
+        if key == "n" {
+            if flags == [.command, .option] { startCreating(directory: false); return true }
+            if flags == [.command, .shift] { startCreating(directory: true); return true }
+        }
+        guard let file = model.visibleFiles.first(where: { $0.id == model.selectedFileID }) else { return false }
+        if flags == [.command, .shift], key == "c" { copyPath(file); return true }
+        if flags == .command, event.keyCode == 51 { removing = model.captureItem(file); return true }
+        if flags.isEmpty, event.keyCode == 120 { startRenaming(file); return true } // F2
+        return false
+    }
+
 }

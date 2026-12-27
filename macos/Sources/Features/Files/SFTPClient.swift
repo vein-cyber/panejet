@@ -29,7 +29,36 @@ actor SFTPClient {
         var response = try request(16) { $0.putString(path) }
         try expect(104, response: &response)
         guard try response.uint32() == 1 else { throw FileBrowserError.protocolError }
-        return try response.string()
+        let path = try response.string()
+        guard BrowserPath.isAbsoluteNormalized(path) else { throw FileBrowserError.protocolError }
+        return path
+    }
+
+    func verifyDirectory(_ path: String) throws {
+        guard BrowserPath.isAbsoluteNormalized(path), try realpath(path) == path else {
+            throw FileBrowserError.changedLocation
+        }
+    }
+
+    func verifyEntry(_ entry: BrowserFile) throws {
+        guard let actual = try attributes(entry.path), sameEntry(entry, actual) else {
+            throw FileBrowserError.changedLocation
+        }
+    }
+
+    private func sameEntry(_ expected: BrowserFile, _ actual: BrowserFile) -> Bool {
+        expected.kind == actual.kind && (actual.kind != .file || expected.size == actual.size) &&
+            (expected.modificationTime == nil || expected.modificationTime == actual.modificationTime)
+    }
+
+    private func attributes(_ path: String) throws -> BrowserFile? {
+        var response = try request(7) { $0.putString(path) }
+        if response.data.first == 101 {
+            var code = response
+            if try code.uint32() == 2 { return nil } // SSH_FX_NO_SUCH_FILE
+        }
+        try expect(105, response: &response)
+        return try response.attributes(path: path, name: (path as NSString).lastPathComponent)
     }
 
     /// REALPATH follows relative/absolute link chains on the server, never on the local Mac.
@@ -59,7 +88,7 @@ actor SFTPClient {
                 let entry = try response.attributes(path: BrowserPath.join(path, name), name: name)
                 if name == "." || name == ".." { continue }
                 // The server must not supply paths outside the requested directory.
-                guard !name.isEmpty, !name.contains("/") else { throw FileBrowserError.protocolError }
+                guard !name.isEmpty, !name.contains("/"), !name.contains("\0") else { throw FileBrowserError.protocolError }
                 entries.append(entry)
             }
             guard count > 0 else { throw FileBrowserError.protocolError }
@@ -91,72 +120,121 @@ actor SFTPClient {
         try status(request(file.isDirectory ? 15 : 13) { $0.putString(file.path) })
     }
 
-    func download(_ path: String, to destination: URL, progress: @Sendable (UInt64) -> Void) throws {
-        let file = try openRegular(path)
+    func download(
+        _ path: String, to destination: URL, followsLinks: Bool = true, progress: @Sendable (UInt64) -> Void
+    ) throws {
+        let directory = try LocalBrowserDirectory(destination.deletingLastPathComponent())
+        try download(path, to: directory, named: destination.lastPathComponent, followsLinks: followsLinks, progress: progress)
+    }
+
+    func download(
+        _ path: String, to directory: LocalBrowserDirectory, named name: String,
+        followsLinks: Bool, progress: @Sendable (UInt64) -> Void
+    ) throws {
+        try Task.checkCancellation()
+        let file = try openRegular(path, followsLinks: followsLinks)
         defer { try? close(file) }
-        let temporary = destination.deletingLastPathComponent()
-            .appendingPathComponent(".ghosttycn-download-" + UUID().uuidString)
-        let descriptor = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
-        guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { try? FileManager.default.removeItem(at: temporary) }
-        let output = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        defer { try? output.close() }
-        var offset: UInt64 = 0
-        while let data = try read(file, offset: offset, count: 32_768) {
-            try output.write(contentsOf: data)
-            offset += UInt64(data.count)
-            progress(offset)
+        try directory.writeFile(name) { output in
+            var offset: UInt64 = 0
+            while let data = try read(file, offset: offset, count: 32_768) {
+                try Task.checkCancellation()
+                try output.write(contentsOf: data)
+                offset += UInt64(data.count)
+                progress(offset)
+            }
         }
-        try output.synchronize()
-        try output.close()
-        // moveItem refuses to replace an existing destination.
-        try FileManager.default.moveItem(at: temporary, to: destination)
     }
 
     func upload(_ source: URL, to directory: String, progress: @Sendable (UInt64) -> Void) throws {
-        try BrowserPath.validateName(source.lastPathComponent)
+        guard BrowserPath.isLocalURL(source) else { throw FileBrowserError.transferType }
         let input = try regularFile(source.path)
-        defer { try? input.close() }
-        let temporary = BrowserPath.join(directory, ".ghosttycn-upload-" + UUID().uuidString)
-        let destination = BrowserPath.join(directory, source.lastPathComponent)
-        let file = try handle(3) {
-            $0.putString(temporary)
-            $0.put(2 | 8 | 32) // WRITE | CREAT | EXCL: never truncate an existing file
-            $0.put(4) // permissions
-            $0.put(0o600)
-        }
-        var completed = false
-        defer {
-            if !completed {
-                try? close(file)
-                try? status(request(13) { $0.putString(temporary) })
-            }
-        }
-        var offset: UInt64 = 0
-        while let data = try input.read(upToCount: 32_768), !data.isEmpty {
-            try status(request(6) { $0.putBytes(file); $0.put64(offset); $0.putBytes(data) })
-            offset += UInt64(data.count)
-            progress(offset)
-        }
-        try close(file)
-        // SFTP v3 RENAME must fail if destination exists. Do not use posix-rename.
-        try rename(temporary, to: destination)
-        completed = true
+        try upload(input, named: source.lastPathComponent, to: directory, progress: progress)
     }
 
-    private func openRegular(_ path: String) throws -> Data {
-        // Resolve links deliberately for reads. Mutations still use the original link path.
-        // OPEN + FSTAT also checks the actual opened object, not only a stale listing.
-        let target = try resolve(path)
-        guard target.kind == .file else {
-            throw FileBrowserError.notRegularFile
+    func upload(_ input: FileHandle, named name: String, to directory: String, progress: @Sendable (UInt64) -> Void) throws {
+        defer { try? input.close() }
+        try createFile(name, in: directory) { file in
+            var offset: UInt64 = 0
+            while let data = try input.read(upToCount: 32_768), !data.isEmpty {
+                try Task.checkCancellation()
+                try status(request(6) { $0.putBytes(file); $0.put64(offset); $0.putBytes(data) })
+                offset += UInt64(data.count)
+                progress(offset)
+            }
         }
+    }
+
+    func makeFile(_ name: String, in directory: String) throws {
+        try createFile(name, in: directory) { _ in }
+    }
+
+    private func createFile(_ name: String, in directory: String, write: (Data) throws -> Void) throws {
+        try BrowserPath.validateName(name)
+        try verifyDirectory(directory)
+        try Task.checkCancellation()
+        let temporary = BrowserPath.join(directory, ".ghosttycn-upload-" + UUID().uuidString)
+        let destination = BrowserPath.join(directory, name)
+        guard try attributes(destination) == nil else { throw FileBrowserError.nameConflict }
+        let file: Data
+        do {
+            file = try handle(3) {
+                $0.putString(temporary)
+                $0.put(2 | 8 | 32) // WRITE | CREAT | EXCL
+                $0.put(4) // permissions
+                $0.put(0o600)
+            }
+        } catch FileBrowserError.server(let message) {
+            throw FileBrowserError.server(message)
+        } catch {
+            throw FileBrowserError.uploadCleanupFailed // OPEN may have reached the server.
+        }
+
+        var closed = false
+        do {
+            try write(file)
+            try close(file)
+            closed = true
+            try verifyDirectory(directory)
+            try Task.checkCancellation()
+            // SFTP v3 RENAME fails if the destination exists.
+            do { try rename(temporary, to: destination) } catch FileBrowserError.server(let message) {
+                if try attributes(destination) != nil { throw FileBrowserError.nameConflict }
+                throw FileBrowserError.server(message)
+            }
+        } catch {
+            if !closed { try? close(file) }
+            do {
+                try verifyDirectory(directory)
+                try status(request(13) { $0.putString(temporary) })
+            } catch {
+                throw FileBrowserError.uploadCleanupFailed
+            }
+            throw error
+        }
+    }
+
+    private func openRegular(_ path: String, followsLinks: Bool = true) throws -> Data {
+        let target: BrowserFile
+        if followsLinks {
+            target = try resolve(path)
+        } else {
+            try verifyDirectory(BrowserPath.parent(path))
+            guard try realpath(path) == path, let entry = try attributes(path) else {
+                throw FileBrowserError.transferType
+            }
+            target = entry
+        }
+        guard target.kind == .file else { throw FileBrowserError.notRegularFile }
         let file = try handle(3) { $0.putString(target.path); $0.put(1); $0.put(0) }
         do {
             var attributes = try request(8) { $0.putBytes(file) }
             try expect(105, response: &attributes)
-            guard try attributes.attributes(path: path, name: "").kind == .file else {
-                throw FileBrowserError.notRegularFile
+            let opened = try attributes.attributes(path: path, name: "")
+            guard opened.kind == .file else { throw FileBrowserError.notRegularFile }
+            if !followsLinks {
+                guard sameEntry(target, opened), try realpath(path) == path else {
+                    throw FileBrowserError.changedLocation
+                }
             }
             return file
         } catch {

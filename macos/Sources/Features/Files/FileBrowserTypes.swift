@@ -6,6 +6,16 @@ struct BrowserFile: Identifiable, Hashable, Sendable {
     let name: String
     let kind: Kind
     let size: UInt64
+    let modificationTime: UInt32?
+
+    init(path: String, name: String, kind: Kind, size: UInt64, modificationTime: UInt32? = nil) {
+        self.path = path
+        self.name = name
+        self.kind = kind
+        self.size = size
+        self.modificationTime = modificationTime
+    }
+
     var id: String { path }
     var isDirectory: Bool { kind == .directory }
     var displayedSize: String? {
@@ -23,6 +33,7 @@ struct BrowserFile: Identifiable, Hashable, Sendable {
 
 enum FileBrowserError: LocalizedError {
     case invalidName, invalidHost, protocolError, disconnected, timeout, notRegularFile, tooManyFiles
+    case changedLocation, nameConflict, singleFileRequired, transferType, transferInterrupted, uploadCleanupFailed
     case server(String)
 
     var errorDescription: String? {
@@ -34,6 +45,12 @@ enum FileBrowserError: LocalizedError {
         case .timeout: return String(localized: "The file operation timed out. Use Refresh before trying again.")
         case .notRegularFile: return String(localized: "Only regular files can be previewed or transferred.")
         case .tooManyFiles: return String(localized: "This folder has too many entries to display safely.")
+        case .changedLocation: return String(localized: "The original folder or connection changed. Start the operation again.")
+        case .nameConflict: return String(localized: "An item with that name already exists.")
+        case .singleFileRequired: return String(localized: "Choose or drag a single file.")
+        case .transferType: return String(localized: "Only regular files can be copied. Folders, links and special files are unsupported.")
+        case .transferInterrupted: return String(localized: "The file operation could not start while the file browser was busy.")
+        case .uploadCleanupFailed: return String(localized: "The upload was interrupted. Check the original folder for the file and any hidden upload temporary file.")
         case .server(let detail): return String(localized: "File operation failed:") + "\n" + detail
         }
     }
@@ -45,6 +62,15 @@ enum BrowserPath {
               !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             throw FileBrowserError.invalidName
         }
+    }
+
+    static func isLocalURL(_ url: URL) -> Bool {
+        url.isFileURL && (url.host?.isEmpty != false || url.host == "localhost") && !url.path.contains("\0")
+    }
+
+    static func isAbsoluteNormalized(_ path: String) -> Bool {
+        path == "/" || (path.hasPrefix("/") && path.dropFirst().split(separator: "/", omittingEmptySubsequences: false)
+            .allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." && !$0.contains("\0") })
     }
 
     static func join(_ directory: String, _ name: String) -> String {
@@ -117,6 +143,30 @@ actor LocalFileBrowser {
         return try handle.read(upToCount: 262_144) ?? Data()
     }
 
+    func openDirectory(_ path: String) throws -> LocalBrowserDirectory {
+        try LocalBrowserDirectory(URL(fileURLWithPath: path, isDirectory: true))
+    }
+
+    func copy(
+        _ input: FileHandle, to destination: LocalBrowserDirectory, name: String,
+        progress: @Sendable (UInt64) -> Void
+    ) throws {
+        defer { try? input.close() }
+        try destination.writeFile(name) { output in
+            var count: UInt64 = 0
+            while let data = try input.read(upToCount: 262_144), !data.isEmpty {
+                try Task.checkCancellation()
+                try output.write(contentsOf: data)
+                count += UInt64(data.count)
+                progress(count)
+            }
+        }
+    }
+
+    func makeFile(_ name: String, in directory: LocalBrowserDirectory) throws {
+        try directory.writeFile(name) { _ in }
+    }
+
     func makeDirectory(_ path: String) throws {
         try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: false)
     }
@@ -125,15 +175,21 @@ actor LocalFileBrowser {
         try FileManager.default.moveItem(atPath: path, toPath: destination)
     }
 
-    func trash(_ path: String) throws {
-        try FileManager.default.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
+    func trash(_ name: String, in directory: LocalBrowserDirectory, identity: LocalBrowserDirectory.Identity?) throws {
+        guard try directory.identity(of: name) == identity else { throw FileBrowserError.changedLocation }
+        try Task.checkCancellation()
+        try FileManager.default.trashItem(
+            at: URL(fileURLWithPath: BrowserPath.join(directory.path, name)), resultingItemURL: nil)
     }
 }
 
 /// O_NONBLOCK prevents a replaced file (e.g. a FIFO) from hanging the browser.
-func regularFile(_ path: String) throws -> FileHandle {
-    let descriptor = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-    guard descriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+func regularFile(at directory: Int32 = AT_FDCWD, _ path: String) throws -> FileHandle {
+    let descriptor = openat(directory, path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+    guard descriptor >= 0 else {
+        if errno == ELOOP { throw FileBrowserError.transferType }
+        throw browserPOSIXError()
+    }
     var info = stat()
     guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG else {
         close(descriptor)

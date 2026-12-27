@@ -401,7 +401,9 @@ extension Ghostty {
             updateTrackingAreas()
 
             // The UTTypes that can be dragged onto this view.
-            registerForDraggedTypes(Array(Self.dropTypes))
+            registerForDraggedTypes(Array(Self.dropTypes.union(NSFilePromiseReceiver.readableDraggedTypes.map {
+                NSPasteboard.PasteboardType($0)
+            })))
         }
 
         required init?(coder: NSCoder) {
@@ -2316,6 +2318,9 @@ extension Ghostty.SurfaceView {
     ]
 
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
+        if let source = sender.draggingSource as? FileBrowserRowInteraction.Observer {
+            return source.canDrop(in: self) ? .copy : []
+        }
         guard let types = sender.draggingPasteboard.types else { return [] }
 
         // If the dragging object contains none of our types then we return none.
@@ -2330,6 +2335,9 @@ extension Ghostty.SurfaceView {
     }
 
     override func performDragOperation(_ sender: any NSDraggingInfo) -> Bool {
+        if let source = sender.draggingSource as? FileBrowserRowInteraction.Observer {
+            return source.acceptDrop(in: self)
+        }
         let pb = sender.draggingPasteboard
 
         let content = pb.getOpinionatedStringContents()

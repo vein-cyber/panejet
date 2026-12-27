@@ -120,6 +120,7 @@ struct TerminalView<ViewModel: TerminalViewModel>: View {
             .onDisappear { fileBrowser.disconnect() }
             .task(id: SSHObservation(surfaceID: activeSurface?.id, filesVisible: viewModel.fileBrowserIsShowing)) {
                 guard terminalController != nil || viewModel.fileBrowserIsShowing else { return }
+                if viewModel.fileBrowserIsShowing { fileBrowser.observeSurface(activeSurface?.id) }
                 while !Task.isCancelled {
                     let surface = activeSurface
                     let id = surface?.id

@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Darwin
 import Testing
@@ -133,7 +134,7 @@ struct FileBrowserTests {
     @Test func fileActionTranslationsDoNotReuseTheKeyboardDeleteKey() throws {
         let path = try #require(Bundle.main.path(forResource: "zh-Hans", ofType: "lproj"))
         let chinese = try #require(Bundle(path: path))
-        let actions = ["New folder": "新建文件夹",
+        let actions = ["New folder": "新建文件夹", "New file": "新建文件",
                        "Upload file": "上传文件", "Download file": "下载文件",
                        "Rename": "重命名", "Delete item": "删除", "Learn why": "了解原因"]
         for (key, expected) in actions {
@@ -196,6 +197,228 @@ struct FileBrowserTests {
         try await local.rename(file.path, to: renamed.path)
         #expect(FileManager.default.fileExists(atPath: renamed.path))
         await #expect(throws: (any Error).self) { try await local.rename(renamed.path, to: link.path) }
+    }
+
+    @MainActor @Test(arguments: [false, true])
+    func createsAndCopiesOneRegularFileWithoutReplacingAnything(remote: Bool) async throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let files = root.appendingPathComponent("files", isDirectory: true)
+        let finder = root.appendingPathComponent("finder", isDirectory: true)
+        try FileManager.default.createDirectory(at: files, withIntermediateDirectories: false)
+        try FileManager.default.createDirectory(at: finder, withIntermediateDirectories: false)
+        let payload = Data((0..<97_233).map { UInt8(truncatingIfNeeded: $0) })
+        let source = finder.appendingPathComponent("中文 ' payload.bin")
+        try payload.write(to: source)
+        let model = FileBrowserModel { _ in
+            SFTPClient(transport: try SFTPTransport(executable: "/usr/libexec/sftp-server", arguments: ["-d", files.path]))
+        }
+        defer { model.disconnect() }
+        if remote {
+            model.observeTerminal(.ssh(SSHFileConnection(host: "fixture-host")), directory: nil)
+        } else {
+            model.navigate(files.path)
+        }
+        try await waitForIdle(model)
+        let target = try #require(model.captureTarget())
+
+        model.create("empty.txt", directory: false, in: target)
+        try await waitForIdle(model)
+        let empty = files.appendingPathComponent("empty.txt")
+        #expect(try Data(contentsOf: empty).isEmpty)
+        try Data("existing".utf8).write(to: empty)
+        model.create("empty.txt", directory: false, in: target)
+        try await waitForIdle(model)
+        #expect(model.error == FileBrowserError.nameConflict.localizedDescription)
+        #expect(try Data(contentsOf: empty) == Data("existing".utf8))
+        model.create("../outside", directory: false, in: target)
+        #expect(model.error == FileBrowserError.invalidName.localizedDescription)
+
+        model.importFile(source, into: target)
+        try await waitForIdle(model)
+        let copied = files.appendingPathComponent(source.lastPathComponent)
+        #expect(try Data(contentsOf: copied) == payload)
+        let file = try #require(model.files.first { $0.name == source.lastPathComponent })
+        let item = try #require(model.captureItem(file))
+        let destination = finder.appendingPathComponent("published.bin")
+        model.exportFile(item, to: destination)
+        try await waitForIdle(model)
+        #expect(try Data(contentsOf: destination) == payload)
+        #expect(try Data(contentsOf: source) == payload)
+
+        let incumbent = Data("incumbent".utf8)
+        try incumbent.write(to: destination)
+        model.exportFile(item, to: destination)
+        try await waitForIdle(model)
+        #expect(model.error == FileBrowserError.nameConflict.localizedDescription)
+        #expect(try Data(contentsOf: destination) == incumbent)
+        model.importFile(source, into: target)
+        try await waitForIdle(model)
+        #expect(model.error == FileBrowserError.nameConflict.localizedDescription)
+        #expect(try Data(contentsOf: copied) == payload)
+
+        let link = finder.appendingPathComponent("link")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: source)
+        model.importFile(link, into: target)
+        try await waitForIdle(model)
+        #expect(model.error == FileBrowserError.transferType.localizedDescription)
+        model.importFile(finder, into: target)
+        try await waitForIdle(model)
+        #expect(model.error != nil)
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: finder.path)) ==
+            [source.lastPathComponent, destination.lastPathComponent, "link"])
+        #expect(Set(try FileManager.default.contentsOfDirectory(atPath: files.path)) == ["empty.txt", source.lastPathComponent])
+    }
+
+    @MainActor @Test(arguments: [false, true])
+    func deferredOperationsCannotFollowADifferentFolderOrSession(remote: Bool) async throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = root.appendingPathComponent("original", isDirectory: true)
+        let next = root.appendingPathComponent("next", isDirectory: true)
+        for directory in [original, next] {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+            try Data(directory.lastPathComponent.utf8).write(to: directory.appendingPathComponent("same.txt"))
+        }
+        let model = FileBrowserModel { _ in
+            SFTPClient(transport: try SFTPTransport(executable: "/usr/libexec/sftp-server", arguments: ["-d", original.path]))
+        }
+        defer { model.disconnect() }
+        let context = TerminalSSHContext.ssh(SSHFileConnection(host: "fixture-host"))
+        if remote { model.observeTerminal(context, directory: nil) } else { model.navigate(original.path) }
+        try await waitForIdle(model)
+        let listed = try #require(model.files.first)
+        let item = try #require(model.captureItem(listed))
+        let destination = root.appendingPathComponent("outside.txt")
+        let error = FileBrowserError.changedLocation.localizedDescription
+
+        model.navigate(next.path)
+        try await waitForIdle(model)
+        model.create("cannot-create.txt", directory: false, in: item.target)
+        #expect(model.error == error)
+        model.importFile(original.appendingPathComponent("same.txt"), into: item.target)
+        #expect(model.error == error)
+        model.remove(item)
+        #expect(model.error == error)
+        model.rename(item, name: "cannot-rename.txt")
+        #expect(model.error == error)
+        model.exportFile(item, to: destination)
+        #expect(model.error == error)
+        #expect(!FileManager.default.fileExists(atPath: destination.path))
+
+        model.navigate(original.path)
+        try await waitForIdle(model)
+        let beforeSwitch = try #require(model.captureTarget())
+        model.observeSurface(UUID())
+        if remote { model.observeTerminal(context, directory: nil) } else { model.navigate(original.path) }
+        try await waitForIdle(model)
+        model.create("cannot-create.txt", directory: false, in: beforeSwitch)
+        #expect(model.error == error)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: original.path) == ["same.txt"])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: next.path) == ["same.txt"])
+    }
+
+    @MainActor @Test(arguments: [false, true])
+    func terminalDragEscapesPathsAndRequiresTheOriginalForeground(remote: Bool) async throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let filename = "a ' & b.txt"
+        let unsafeName = "unsafe\nreturn"
+        for name in [filename, unsafeName] {
+            try Data().write(to: root.appendingPathComponent(name))
+        }
+
+        let model = FileBrowserModel { _ in
+            SFTPClient(transport: try SFTPTransport(executable: "/usr/libexec/sftp-server", arguments: ["-d", root.path]))
+        }
+        defer { model.disconnect() }
+
+        let surface = UUID()
+        let context: TerminalSSHContext = remote ? .ssh(SSHFileConnection(host: "fixture-host")) : .local
+        model.observeSurface(surface)
+        model.observeTerminal(context, directory: root, foregroundGroup: 101)
+        try await waitForIdle(model)
+
+        let file = try #require(model.files.first { $0.name == filename })
+        let item = try #require(model.captureItem(file))
+        let text = try #require(model.terminalDropText(for: item, surfaceID: surface, foregroundGroup: 101))
+        #expect(text.hasSuffix(#"/a\ \'\ \&\ b.txt"#))
+        #expect(model.terminalDropText(for: item, surfaceID: UUID(), foregroundGroup: 101) == nil)
+        #expect(model.terminalDropText(for: item, surfaceID: surface, foregroundGroup: 102) == nil)
+
+        let unsafe = try #require(model.files.first { $0.name == unsafeName })
+        #expect(model.captureItem(unsafe) == nil)
+
+        model.observeSurface(UUID())
+        #expect(model.terminalDropText(for: item, surfaceID: surface, foregroundGroup: 101) == nil)
+    }
+
+    @MainActor @Test func localDragOffersTheSamePathInBothFileFormats() {
+        let url = URL(fileURLWithPath: "/tmp/a ' & b.txt")
+        let writer = FileBrowserRowInteraction.LocalWriter(url: url)
+        #expect(writer.pasteboardPropertyList(forType: .fileURL) as? String == url.absoluteString)
+        #expect((writer.pasteboardPropertyList(forType: FileBrowserRowInteraction.LocalWriter.legacyFileNamesType) as? [String]) == [url.path])
+        #expect(!writer.writableTypes(for: NSPasteboard.withUniqueName()).contains(.string))
+    }
+
+    @MainActor @Test func filePromiseCompletesOnTheOriginalListingOnly() async throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let data = Data([4, 2, 0, 9])
+        try data.write(to: folder.appendingPathComponent("promise.bin"))
+        let model = FileBrowserModel()
+        defer { model.disconnect() }
+        model.navigate(folder.path)
+        try await waitForIdle(model)
+        let file = try #require(model.files.first)
+        let item = try #require(model.captureItem(file))
+        let original = FileBrowserPromise(model: model, item: item)
+        let provider = original.provider()
+        #expect(original.filePromiseProvider(provider, fileNameForType: provider.fileType) == "promise.bin")
+        let types = provider.writableTypes(for: NSPasteboard.withUniqueName())
+        #expect(!Set(types.map(\.rawValue)).isDisjoint(with: NSFilePromiseReceiver.readableDraggedTypes))
+        #expect(!types.contains(.fileURL))
+        #expect(!types.contains(FileBrowserRowInteraction.LocalWriter.legacyFileNamesType))
+        #expect(!types.contains(.string))
+
+        let destination = root.appendingPathComponent("promise.bin")
+        let error: Error? = await withCheckedContinuation { continuation in
+            original.filePromiseProvider(provider, writePromiseTo: destination) { continuation.resume(returning: $0) }
+        }
+        #expect(error == nil)
+        #expect(try Data(contentsOf: destination) == data)
+        try await waitForIdle(model)
+        let pending = FileBrowserPromise(model: model, item: item)
+        let stale = pending.provider()
+        let cancelledDestination = root.appendingPathComponent("stale.bin")
+        model.navigate(root.path)
+        try await waitForIdle(model)
+        let failure: Error? = await withCheckedContinuation { continuation in
+            pending.filePromiseProvider(stale, writePromiseTo: cancelledDestination) { continuation.resume(returning: $0) }
+        }
+        #expect(failure?.localizedDescription == FileBrowserError.changedLocation.localizedDescription)
+        #expect(model.error == nil)
+        #expect(!FileManager.default.fileExists(atPath: cancelledDestination.path))
+    }
+
+    @Test func localCopyDoesNotWriteThroughAReplacedDirectoryAndCleansUpFailedStaging() throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = root.appendingPathComponent("original")
+        let moved = root.appendingPathComponent("moved")
+        try FileManager.default.createDirectory(at: original, withIntermediateDirectories: false)
+        let directory = try LocalBrowserDirectory(original)
+        #expect(throws: FileBrowserError.self) {
+            try directory.writeFile("copy.bin") { output in
+                try output.write(contentsOf: Data([0, 7]))
+                try FileManager.default.moveItem(at: original, to: moved)
+                try FileManager.default.createSymbolicLink(at: original, withDestinationURL: root)
+            }
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: moved.path).isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: root.appendingPathComponent("copy.bin").path))
     }
 
     /// Exercises real v3 framing/handles, partial reads, EOF and mutations against
