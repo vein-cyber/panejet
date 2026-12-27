@@ -88,6 +88,25 @@ def watch_disconnects():
 
 threading.Thread(target=watch_disconnects, daemon=True).start()
 
+delayed_lstat = root / "delay-lstat.json"
+lstat_timing = root / "lstat-timing.jsonl"
+lstat_lock = threading.Lock()
+
+
+def delay_fixture_lstat(path):
+    with lstat_lock:
+        try:
+            request = json.loads(delayed_lstat.read_text())
+        except (FileNotFoundError, ValueError):
+            return
+        if request.get("path") != path:
+            return
+        delayed_lstat.unlink()
+    with lstat_timing.open("a", buffering=1) as timing:
+        timing.write(json.dumps({"event": "started", "time": time.time(), "path": path}) + "\n")
+        time.sleep(min(5, max(0, float(request.get("seconds", 0)))))
+        timing.write(json.dumps({"event": "finished", "time": time.time(), "path": path}) + "\n")
+
 
 class RegularHandle(paramiko.SFTPHandle):
     def stat(self):
@@ -131,6 +150,7 @@ class SFTP(paramiko.SFTPServerInterface):
 
     def lstat(self, path):
         try:
+            delay_fixture_lstat(path)
             return paramiko.SFTPAttributes.from_stat(self.entry(path).lstat())
         except OSError as error:
             return paramiko.SFTPServer.convert_errno(error.errno or 13)
@@ -286,6 +306,7 @@ Host fixture-password
         "remoteStarts": str(remote_starts), "localStarts": str(local_starts),
         "identity": str(cert_key), "certificate": str(selected_certificate), "disconnect": str(disconnect),
         "strictConfig": str(strict_config), "strictKnownHosts": str(strict_known),
+        "delayLstat": str(delayed_lstat), "lstatTiming": str(lstat_timing),
     }))
     print(root / "fixture.json", flush=True)
     while True:

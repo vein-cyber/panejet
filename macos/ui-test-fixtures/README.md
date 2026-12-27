@@ -45,3 +45,8 @@ The fixture creates separate local, remote and Finder folders with deterministic
 binary files. The tests check copied bytes, refusal to overwrite, an injected
 remote commit failure, empty files and cancellation of the delete confirmation.
 Restart the fixture between Finder runs so its synthetic destinations are empty.
+
+For terminal-drop timing checks, write `{"path": "<absolute synthetic file>",
+"seconds": 0.8}` to the `delayLstat` path from the fixture JSON. The next
+matching SFTP LSTAT consumes it and records start and finish times in
+`lstatTiming`. Arm it after the file is already visible in the browser.

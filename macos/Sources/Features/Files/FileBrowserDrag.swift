@@ -115,7 +115,7 @@ struct FileBrowserRowInteraction: NSViewRepresentable {
         var beginDrag: (() -> FileBrowserDrag?)?
         private var activeDrag: FileBrowserDrag?
         private var pressLocation: NSPoint?
-        private var pendingTerminalDrop: (@MainActor () async -> Void)?
+        private var pendingTerminalDrop: ((Bool) -> Void)?
         private var appearanceUpdatePending = false
 
         func canDrop(in surface: Ghostty.SurfaceView) -> Bool {
@@ -125,15 +125,18 @@ struct FileBrowserRowInteraction: NSViewRepresentable {
         func acceptDrop(in surface: Ghostty.SurfaceView) -> Bool {
             guard pendingTerminalDrop == nil, let drag = activeDrag, drag.canDropInTerminal(surface),
                   let window = surface.window, window === self.window, window.isKeyWindow else { return false }
-            let responder = window.firstResponder
-            pendingTerminalDrop = { [weak surface, weak window, weak responder] in
-                guard let surface, let window, surface.window === window, window.isKeyWindow,
-                      window.firstResponder === responder || window.firstResponder === surface else { return }
-                guard let text = await drag.terminalText(surface), surface.window === window, window.isKeyWindow,
-                      window.firstResponder === responder || window.firstResponder === surface,
-                      let model = surface.surfaceModel,
-                      window.makeFirstResponder(surface) else { return }
-                model.pasteText(text)
+            guard let id = surface.reserveFileDrop(in: window, isCurrent: drag.canDropInTerminal) else { return false }
+            pendingTerminalDrop = { [weak surface] accepted in
+                guard accepted else {
+                    surface?.cancelFileDrop(id)
+                    return
+                }
+                DispatchQueue.main.async { [weak surface] in
+                    Task { @MainActor in
+                        guard let surface, surface.isFileDropPending(id) else { return }
+                        surface.finishFileDrop(id, text: await drag.terminalText(surface))
+                    }
+                }
             }
             return true
         }
@@ -209,9 +212,7 @@ struct FileBrowserRowInteraction: NSViewRepresentable {
             activeDrag?.snapshot?.finish(retainForReceiver: operation == .copy && terminalDrop == nil)
             pendingTerminalDrop = nil
             activeDrag = nil
-            if operation == .copy, let terminalDrop {
-                DispatchQueue.main.async { Task { await terminalDrop() } }
-            }
+            terminalDrop?(operation == .copy)
         }
     }
 }
