@@ -2851,8 +2851,8 @@ pub fn keyCallback(
     self: *Surface,
     event_orig: input.KeyEvent,
 ) !InputEffect {
-    if (event_orig.action == .release and self.user_input_release_blocked) return .consumed;
-    if (self.user_input_blocked and event_orig.action != .release) return .consumed;
+    if (!allowKeyInput(self.user_input_blocked, self.user_input_release_blocked, event_orig.action))
+        return .consumed;
     // log.warn("text keyCallback event={}", .{event_orig});
 
     // Apply key remappings to transform modifiers before any processing.
@@ -2874,7 +2874,7 @@ pub fn keyCallback(
         while (i > 0) {
             i -= 1;
             const queued = &queued_keys[i];
-            if (!queued.encoded.key_down or queued.press.key != event.key) continue;
+            if (queued.encoded.key_down == null or queued.press.key != event.key) continue;
             if (queued.release_mods == null) queued.release_mods = event.mods;
             break;
         }
@@ -3014,7 +3014,7 @@ pub fn keyCallback(
         }
 
         self.queueEncodedKey(encoded.write);
-        if (!self.readonly and encoded.key_down) self.reported_keys.record(event);
+        if (!self.readonly) self.reported_keys.record(event, encoded.key_down);
     } else {
         // No valid request means that we didn't encode anything.
         return .ignored;
@@ -3365,8 +3365,8 @@ fn endKeySequence(
     switch (if (self.user_input_blocked) .drop else action) {
         .flush => for (self.keyboard.sequence_queued.items) |queued| {
             self.queueEncodedKey(queued.encoded.write);
-            if (self.readonly or !queued.encoded.key_down) continue;
-            self.reported_keys.record(queued.press);
+            if (self.readonly or queued.encoded.key_down == null) continue;
+            self.reported_keys.record(queued.press, queued.encoded.key_down);
             if (queued.release_mods) |mods| {
                 if (self.reported_keys.release(queued.press.key, mods)) |release| {
                     self.writeReportedKeyRelease(release) catch |err| {
@@ -3386,16 +3386,16 @@ fn endKeySequence(
     }
 }
 
+fn allowKeyInput(blocked: bool, release_blocked: bool, action: input.Action) bool {
+    return switch (action) {
+        .release => !release_blocked,
+        .press, .repeat => !blocked,
+    };
+}
+
 const EncodedKey = struct {
     write: termio.Message.WriteReq,
-    key_down: bool,
-
-    fn reportsKeyDown(event: input.KeyEvent, opts: input.key_encode.Options) bool {
-        // Win32 repeats are new down reports even after focus loss cleared
-        // the table. Other protocols retain their usual tracking semantics.
-        if (opts.win32_input) return input.key_encode.win32KeyDown(event, opts);
-        return event.action == .press;
-    }
+    key_down: ?input.key_encode.KeyDown,
 };
 
 /// Encodes the key event into a write request. The write request will
@@ -3407,6 +3407,7 @@ fn encodeKey(
 ) !?EncodedKey {
     // Build our encoding options, which requires the lock.
     const encoding_opts = self.encodeKeyOpts();
+    var key_down: ?input.key_encode.KeyDown = null;
     const write_req: termio.Message.WriteReq = req: {
 
         // Try to write the input into a small array. This fits almost
@@ -3414,11 +3415,12 @@ fn encodeKey(
         // pre-edits.
         var data: termio.Message.WriteReq.Small.Array = undefined;
         var writer: std.Io.Writer = .fixed(&data);
-        if (input.key_encode.encode(
+        if (input.key_encode.encodeTracked(
             &writer,
             event,
             encoding_opts,
-        )) {
+        )) |reported| {
+            key_down = reported;
             const written = writer.buffered();
 
             // Special-case: we did nothing.
@@ -3445,7 +3447,7 @@ fn encodeKey(
         );
         defer alloc_writer.deinit();
 
-        try input.key_encode.encode(
+        key_down = try input.key_encode.encodeTracked(
             &alloc_writer.writer,
             event,
             encoding_opts,
@@ -3472,7 +3474,7 @@ fn encodeKey(
 
     return .{
         .write = write_req,
-        .key_down = EncodedKey.reportsKeyDown(event, encoding_opts),
+        .key_down = key_down,
     };
 }
 
@@ -3488,15 +3490,18 @@ const ReportedKeys = struct {
     const Identity = struct {
         unshifted_codepoint: u21,
         win32: input.KeyEvent.Win32,
+        num_lock: bool,
     };
 
     keys: std.EnumMap(input.Key, Identity) = .{},
 
-    fn record(self: *ReportedKeys, event: input.KeyEvent) void {
+    fn record(self: *ReportedKeys, event: input.KeyEvent, encoded: ?input.key_encode.KeyDown) void {
+        const identity = encoded orelse return;
         if (event.key == .unidentified or self.keys.contains(event.key)) return;
         self.keys.put(event.key, .{
             .unshifted_codepoint = event.unshifted_codepoint,
-            .win32 = event.win32,
+            .win32 = identity.win32,
+            .num_lock = identity.num_lock,
         });
     }
 
@@ -3514,7 +3519,7 @@ const ReportedKeys = struct {
     fn nextFocusRelease(self: *ReportedKeys) ?input.KeyEvent {
         var iterator = self.keys.iterator();
         const next = iterator.next() orelse return null;
-        return self.release(next.key, .{});
+        return self.release(next.key, .{ .num_lock = next.value.num_lock });
     }
 };
 
@@ -6921,7 +6926,7 @@ test "file drop input pairs only reported keyboard presses" {
         .{ .key = .shift_right, .encoded = "\x1b[57447;1:3u" },
     }) |side| {
         var tracked: ReportedKeys = .{};
-        tracked.record(.{ .key = side.key });
+        tracked.record(.{ .key = side.key }, .{});
         const release = tracked.nextFocusRelease().?;
         var data: [64]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&data);
@@ -6932,10 +6937,10 @@ test "file drop input pairs only reported keyboard presses" {
     }
 
     var tracked: ReportedKeys = .{};
-    tracked.record(.{ .key = .key_a, .unshifted_codepoint = 'a', .utf8 = "not retained" });
-    tracked.record(.{ .key = .key_b, .unshifted_codepoint = 'b' });
+    tracked.record(.{ .key = .key_a, .unshifted_codepoint = 'a', .utf8 = "not retained" }, .{});
+    tracked.record(.{ .key = .key_b, .unshifted_codepoint = 'b' }, .{});
     const repeat: input.KeyEvent = .{ .key = .key_a, .action = .repeat, .unshifted_codepoint = 'z' };
-    try std.testing.expect(!EncodedKey.reportsKeyDown(repeat, opts));
+    tracked.record(repeat, .{});
     const earlier_release = tracked.release(.key_b, .{}).?;
     try std.testing.expect(tracked.release(.key_c, .{}) == null);
     var data: [128]u8 = undefined;
@@ -6950,37 +6955,73 @@ test "file drop input pairs only reported keyboard presses" {
     try std.testing.expect(tracked.release(.key_b, .{}) == null);
 }
 
-test "file drop input pairs a Win32 repeat after focus loss" {
-    const opts: input.key_encode.Options = .{ .win32_input = true };
-    const press: input.KeyEvent = .{ .key = .key_b, .utf8 = "b", .unshifted_codepoint = 'b' };
-    var repeat = press;
-    repeat.action = .repeat;
-    var tracked: ReportedKeys = .{};
-    var buf: [256]u8 = undefined;
-    var writer: std.Io.Writer = .fixed(&buf);
-
-    for ([_]input.KeyEvent{ press, repeat, repeat }) |event| {
-        try input.key_encode.encode(&writer, event, opts);
-        if (EncodedKey.reportsKeyDown(event, opts)) tracked.record(event);
-        if (event.action == .press) {
-            try input.key_encode.encode(&writer, tracked.nextFocusRelease().?, opts);
-            try std.testing.expect(tracked.nextFocusRelease() == null);
+test "file drop input pairs repeats after focus loss in the selected protocol" {
+    const kitty: input.key_encode.Options = .{
+        .kitty_flags = .{ .disambiguate = true, .report_events = true, .report_all = true },
+    };
+    const cases = [_]struct {
+        opts: input.key_encode.Options,
+        expected: []const u8,
+    }{
+        .{ .opts = kitty, .expected = "\x1b[98u\x1b[98;1:3u\x1b[98;1:2u\x1b[98;1:2u\x1b[98;1:3u" },
+        .{
+            .opts = .{ .kitty_flags = kitty.kitty_flags, .win32_input = true },
+            .expected = "\x1b[98u\x1b[98;1:3u\x1b[98;1:2u\x1b[98;1:2u\x1b[98;1:3u",
+        },
+        .{
+            .opts = .{ .win32_input = true },
+            .expected = "\x1b[66;48;98;1;0;1_\x1b[66;48;98;0;0;1_\x1b[66;48;98;1;0;1_\x1b[66;48;98;1;0;1_\x1b[66;48;98;0;0;1_",
+        },
+        .{ .opts = .{}, .expected = "bbb" },
+    };
+    for (cases) |c| {
+        const press: input.KeyEvent = .{ .key = .key_b, .utf8 = "b", .unshifted_codepoint = 'b' };
+        var repeat = press;
+        repeat.action = .repeat;
+        var tracked: ReportedKeys = .{};
+        var buf: [256]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        for ([_]input.KeyEvent{ press, repeat, repeat }) |event| {
+            tracked.record(event, try input.key_encode.encodeTracked(&writer, event, c.opts));
+            if (event.action == .press) {
+                if (tracked.nextFocusRelease()) |release| try input.key_encode.encode(&writer, release, c.opts);
+                try std.testing.expect(tracked.nextFocusRelease() == null);
+                // A paused surface admits a physical release, but no new
+                // input from this key or an unrelated one.
+                try std.testing.expect(allowKeyInput(true, false, .release));
+                try std.testing.expect(!allowKeyInput(true, true, .release));
+                for ([_]input.Action{ .press, .repeat }) |action| {
+                    if (allowKeyInput(true, false, action)) {
+                        const paused: input.KeyEvent = .{ .action = action, .key = .key_c, .utf8 = "c", .unshifted_codepoint = 'c' };
+                        tracked.record(paused, try input.key_encode.encodeTracked(&writer, paused, c.opts));
+                    }
+                }
+                try std.testing.expect(tracked.release(.key_c, .{}) == null);
+            }
         }
+        if (tracked.release(.key_b, .{})) |release| try input.key_encode.encode(&writer, release, c.opts);
+        try std.testing.expect(tracked.release(.key_b, .{}) == null);
+        try std.testing.expect(tracked.nextFocusRelease() == null);
+        try std.testing.expectEqualStrings(c.expected, writer.buffered());
     }
-    try input.key_encode.encode(&writer, tracked.release(.key_b, .{}).?, opts);
-    try std.testing.expect(tracked.release(.key_b, .{}) == null);
-    try std.testing.expect(tracked.nextFocusRelease() == null);
+}
 
-    var text = repeat;
-    text.utf8 = "composed";
-    try input.key_encode.encode(&writer, text, opts);
-    try std.testing.expect(!EncodedKey.reportsKeyDown(text, opts));
-    try std.testing.expect(tracked.release(.key_b, .{}) == null);
-    try std.testing.expectEqualStrings(
-        "\x1b[66;48;98;1;0;1_\x1b[66;48;98;0;0;1_" ++
-            "\x1b[66;48;98;1;0;1_\x1b[66;48;98;1;0;1_\x1b[66;48;98;0;0;1_composed",
-        writer.buffered(),
-    );
+test "file drop input focus release preserves the inferred Win32 keypad identity" {
+    const opts: input.key_encode.Options = .{ .win32_input = true };
+    for ([_]bool{ false, true }) |num_lock| {
+        const press: input.KeyEvent = .{
+            .key = .numpad_1,
+            .mods = .{ .num_lock = num_lock },
+            .utf8 = "1",
+        };
+        var tracked: ReportedKeys = .{};
+        var buf: [128]u8 = undefined;
+        var writer: std.Io.Writer = .fixed(&buf);
+        tracked.record(press, try input.key_encode.encodeTracked(&writer, press, opts));
+        try input.key_encode.encode(&writer, tracked.nextFocusRelease().?, opts);
+        try std.testing.expect(tracked.release(.numpad_1, .{}) == null);
+        try std.testing.expectEqualStrings("\x1b[97;79;49;1;32;1_\x1b[97;79;49;0;32;1_", writer.buffered());
+    }
 }
 
 test "file drop input preserves a paired mouse release while paused" {

@@ -103,23 +103,32 @@ pub fn encode(
     event: key.KeyEvent,
     opts: Options,
 ) std.Io.Writer.Error!void {
-    //std.log.warn("KEYENCODER event={} opts={}", .{ event, opts });
+    _ = try encodeTracked(writer, event, opts);
+}
+
+pub const KeyDown = struct {
+    win32: key.KeyEvent.Win32 = .{},
+    num_lock: bool = false,
+};
+
+/// Encode the event and return the identity of a key-down or repeat record
+/// that expects a release. Plain text and legacy encodings return null.
+pub fn encodeTracked(
+    writer: *std.Io.Writer,
+    event: key.KeyEvent,
+    opts: Options,
+) std.Io.Writer.Error!?KeyDown {
+    var down: ?KeyDown = null;
 
     // Kitty being enabled always wins.
-    if (opts.kitty_flags.int() != 0) return try kitty(
-        writer,
-        event,
-        opts,
-    );
-
-    // If win32 mode was requested, encode according to that spec
-    if (opts.win32_input) return try win32(
-        writer,
-        event,
-        opts,
-    );
-
-    return try legacy(writer, event, opts);
+    if (opts.kitty_flags.int() != 0) {
+        try kitty(writer, event, opts, &down);
+    } else if (opts.win32_input) {
+        try win32(writer, event, opts, &down);
+    } else {
+        try legacy(writer, event, opts);
+    }
+    return down;
 }
 
 /// Perform Kitty keyboard protocol encoding of the key event.
@@ -127,6 +136,7 @@ fn kitty(
     writer: *std.Io.Writer,
     event: key.KeyEvent,
     opts: Options,
+    down: *?KeyDown,
 ) std.Io.Writer.Error!void {
     // This should never happen but we'll check anyway.
     if (opts.kitty_flags.int() == 0) return try legacy(
@@ -341,22 +351,12 @@ fn kitty(
         break :seq seq;
     };
 
-    return try seq.encode(writer);
+    try seq.encode(writer);
+    if (opts.kitty_flags.report_events and event.action != .release) down.* = .{ .num_lock = event.mods.num_lock };
 }
 
 fn win32TextOnly(event: key.KeyEvent) bool {
     return event.action != .release and event.utf8.len > 0 and !win32_input.isKeyText(event);
-}
-
-fn win32Record(event: key.KeyEvent, opts: Options) ?win32_input.Record {
-    return win32_input.Record.fromEvent(event, opts.macos_option_as_alt);
-}
-
-/// Whether this event emits a Win32 key-down record rather than plain text.
-pub fn win32KeyDown(event: key.KeyEvent, opts: Options) bool {
-    return opts.win32_input and event.action != .release and !event.composing and
-        !win32TextOnly(event) and
-        win32Record(event, opts) != null;
 }
 
 /// Perform win32-input-mode encoding of the key event. Each press, repeat
@@ -367,6 +367,7 @@ fn win32(
     writer: *std.Io.Writer,
     event: key.KeyEvent,
     opts: Options,
+    down: *?KeyDown,
 ) std.Io.Writer.Error!void {
     // Keys pressed while composing belong to the input method.
     if (event.composing) return;
@@ -378,7 +379,7 @@ fn win32(
 
     // A key with no virtual key code, such as an unidentified key, has no
     // record. Any text it typed is written as plain text.
-    const rec = win32Record(event, opts) orelse {
+    const rec = win32_input.Record.fromEvent(event, opts.macos_option_as_alt) orelse {
         if (event.action != .release) try writer.writeAll(event.utf8);
         return;
     };
@@ -410,6 +411,15 @@ fn win32(
             rec.state.int(),
         },
     );
+    if (rec.down) {
+        var identity = event.win32;
+        // Preserve the VK and scan that were actually sent, even when
+        // inferred from Num Lock or other transient modifiers.
+        identity.virtual_key = rec.vk;
+        identity.scan_code = rec.sc;
+        identity.extended = rec.state.enhanced;
+        down.* = .{ .win32 = identity, .num_lock = rec.state.num_lock };
+    }
 }
 
 /// Perform legacy encoding of the key event. "Legacy" in this case
