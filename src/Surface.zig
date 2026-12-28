@@ -126,6 +126,8 @@ keyboard: Keyboard,
 /// this. Plus, its only for release events where the key text is far
 /// less important.
 pressed_key: ?input.KeyEvent = null,
+/// A paused surface may only synthesize a release for input it actually sent.
+reported_key: ?input.KeyEvent = null,
 
 /// The hash value of the last keybinding trigger that we performed. This
 /// is only set if the last key input matched a keybinding, consumed it,
@@ -235,10 +237,9 @@ const Search = struct {
 
 /// Mouse state for the surface.
 const Mouse = struct {
-    /// The last tracked mouse button state by button, indexed by the
-    /// button's enum value. `max` is the largest value, not a count, so
-    /// the array needs one more slot than that to hold every button.
-    click_state: [input.MouseButton.max + 1]input.MouseButtonState = @splat(.release),
+    local_left_down: bool = false,
+    reported_buttons: std.EnumSet(input.MouseButton) = .{},
+    reporting_generation: u64 = 0,
 
     /// The last mods state when the last mouse button (whatever it was) was
     /// pressed or release.
@@ -255,8 +256,7 @@ const Mouse = struct {
     pressure_stage: input.MousePressureStage = .none,
 
     /// Pending scroll amounts for high-precision scrolls
-    pending_scroll_x: f64 = 0,
-    pending_scroll_y: f64 = 0,
+    scroll: ScrollRemainder = .{},
 
     /// True if the mouse is hidden
     hidden: bool = false,
@@ -267,6 +267,13 @@ const Mouse = struct {
     /// The last x/y in the cursor position for links. We use this to
     /// only process link hover events when the mouse actually moves cells.
     link_point: ?terminal.point.Coordinate = null,
+
+    fn followReportingMode(self: *Mouse, generation: u64) void {
+        if (self.reporting_generation == generation) return;
+        self.reporting_generation = generation;
+        self.reported_buttons = .{};
+        self.event_point = null;
+    }
 
     /// Return the left-click pin only if it still belongs to the active screen.
     fn activeLeftClickPin(self: *const Mouse, screens: *const terminal.ScreenSet) ?*terminal.Pin {
@@ -1708,8 +1715,7 @@ fn mouseRefreshLinks(
         // highlight links until the mouse is unclicked. This follows
         // standard macOS and Linux behavior where a click and drag cancels
         // mouse actions.
-        const left_idx = @backingInt(input.MouseButton.left);
-        if (self.mouse.click_state[left_idx] == .press) click: {
+        if (self.mouse.local_left_down) click: {
             const pin = self.mouse.activeLeftClickPin(&self.io.terminal.screens) orelse break :click;
             const click_pt = self.io.terminal.screens.active.pages.pointFromPin(
                 .viewport,
@@ -2991,6 +2997,9 @@ pub fn keyCallback(
 
     // Encode and send our key. If we didn't encode anything, then we
     // return the effect as ignored.
+    if (event.action == .release and self.reported_key != null and self.reported_key.?.key == event.key) {
+        self.reported_key = null;
+    }
     if (try self.encodeKey(
         event,
         if (insp_ev) |*ev| ev else null,
@@ -3004,11 +3013,11 @@ pub fn keyCallback(
             return .closed;
         }
 
-        self.queueIo(switch (write_req) {
-            .small => |v| .{ .write_small = v },
-            .stable => |v| .{ .write_stable = v },
-            .alloc => |v| .{ .write_alloc = v },
-        }, .unlocked);
+        self.queueEncodedKey(write_req);
+        if (event.action != .release and !self.readonly) {
+            self.reported_key = event;
+            self.reported_key.?.utf8 = "";
+        }
     } else {
         // No valid request means that we didn't encode anything.
         return .ignored;
@@ -3448,6 +3457,30 @@ fn encodeKey(
     return write_req;
 }
 
+fn queueEncodedKey(self: *Surface, write_req: termio.Message.WriteReq) void {
+    self.queueIo(switch (write_req) {
+        .small => |v| .{ .write_small = v },
+        .stable => |v| .{ .write_stable = v },
+        .alloc => |v| .{ .write_alloc = v },
+    }, .unlocked);
+}
+
+fn focusKeyRelease(self: *Surface, event: input.KeyEvent) !InputEffect {
+    if (!self.user_input_blocked) return self.keyCallback(event);
+    if (self.child_exited) return .ignored;
+    // Complete an already pressed key without delivering text, interpreting
+    // bindings, or routing a new event through the paused input entry point.
+    if (try self.encodeKey(makeFocusRelease(event), null)) |req| self.queueEncodedKey(req);
+    return .consumed;
+}
+
+fn makeFocusRelease(event: input.KeyEvent) input.KeyEvent {
+    var release = event;
+    release.action = .release;
+    release.utf8 = "";
+    return release;
+}
+
 fn encodeKeyOpts(self: *const Surface) input.key_encode.Options {
     self.renderer_state.mutex.lockUncancelable(global.io());
     defer self.renderer_state.mutex.unlock(global.io());
@@ -3539,15 +3572,17 @@ pub fn focusCallback(self: *Surface, focused: bool) !void {
         // release event for it. Depending on the apprt, this CAN result in
         // duplicate key release events, but that is better than not sending
         // a key release event at all.
-        var pressed_key = self.pressed_key orelse break :unfocused;
+        const key_to_release = if (self.user_input_blocked) self.reported_key else self.pressed_key;
         self.pressed_key = null;
+        self.reported_key = null;
+        var pressed_key = key_to_release orelse break :unfocused;
 
         // All our actions will be releases
-        pressed_key.action = .release;
+        pressed_key = makeFocusRelease(pressed_key);
 
         // Release the full key first
         if (pressed_key.key != .unidentified) {
-            assert(self.keyCallback(pressed_key) catch |err| err: {
+            assert(self.focusKeyRelease(pressed_key) catch |err| err: {
                 log.warn("error releasing key on focus loss err={}", .{err});
                 break :err .ignored;
             } != .closed);
@@ -3576,7 +3611,7 @@ pub fn focusCallback(self: *Surface, focused: bool) !void {
                     };
                     pressed_key.key = @field(input.Key, keyname ++ "_" ++ side);
                     if (pressed_key.key != original_key) {
-                        assert(self.keyCallback(pressed_key) catch |err| err: {
+                        assert(self.focusKeyRelease(pressed_key) catch |err| err: {
                             log.warn("error releasing key on focus loss err={}", .{err});
                             break :err .ignored;
                         } != .closed);
@@ -3686,6 +3721,23 @@ test "ScrollAmount.accumulate lets the opposite direction undo pending" {
     try testing.expectApproxEqAbs(3, pending, 0.0001);
 }
 
+const ScrollRoute = enum { viewport, alternate_keys, mouse_report };
+
+const ScrollRemainder = struct {
+    route: ScrollRoute = .viewport,
+    generation: u64 = 0,
+    x: f64 = 0,
+    y: f64 = 0,
+
+    fn prepare(self: *ScrollRemainder, route: ScrollRoute, generation: u64, blocked: bool) bool {
+        const allowed = route == .viewport or !blocked;
+        if (self.route != route or self.generation != generation or !allowed) {
+            self.* = .{ .route = route, .generation = generation };
+        }
+        return allowed;
+    }
+};
+
 /// Mouse scroll event. Negative is down, left. Positive is up, right.
 ///
 /// "Natural scrolling" is a macOS term for inverting the scroll direction.
@@ -3706,62 +3758,71 @@ pub fn scrollCallback(
     // Always show the mouse again if it is hidden
     if (self.mouse.hidden) self.showMouse();
 
-    const y: ScrollAmount = if (yoff == 0) .{} else y: {
-        // We use cell_size to determine if we have accumulated enough to trigger a scroll
-        const cell_size: f64 = @floatFromInt(self.size.cell.height);
-
-        // If we have precision scroll, yoff is the number of pixels to scroll. In non-precision
-        // scroll, yoff is the number of wheel ticks. Some mice are capable of reporting fractional
-        // wheel ticks, which don't necessarily get reported as precision scrolls. We normalize all
-        // scroll events to pixels by multiplying the wheel tick value and the cell size. This means
-        // that a wheel tick of 1 results in single scroll event.
-        const yoff_adjusted: f64 = if (scroll_mods.precision)
-            yoff * self.config.mouse_scroll_multiplier.precision
-        else yoff_adjusted: {
-            if (comptime builtin.target.os.tag.isDarwin()) {
-                // Round out the yoff to an absolute minimum of 1. macos tries to
-                // simulate precision scrolling with non precision events by
-                // ramping up the magnitude of the offsets as it detects faster
-                // scrolling. Single click (very slow) scrolls are reported with a
-                // magnitude of 0.1 which would normally require a few clicks
-                // before we register an actual scroll event (depending on cell
-                // height and the mouse_scroll_multiplier setting).
-                const yoff_max: f64 = if (yoff > 0)
-                    @max(yoff, 1)
-                else
-                    @min(yoff, -1);
-
-                break :yoff_adjusted yoff_max * cell_size * self.config.mouse_scroll_multiplier.discrete;
-            } else {
-                break :yoff_adjusted yoff * cell_size * self.config.mouse_scroll_multiplier.discrete;
-            }
-        };
-
-        break :y .accumulate(&self.mouse.pending_scroll_y, yoff_adjusted, cell_size);
-    };
-
-    // Non-precision horizontal scrolls are whole ticks, so only precision
-    // scrolls accumulate.
-    const x: ScrollAmount = if (xoff == 0) .{} else x: {
-        if (!scroll_mods.precision) {
-            const x_delta_isize: isize = @intFromFloat(@round(xoff));
-            break :x .{ .delta = x_delta_isize };
-        }
-
-        const cell_size: f64 = @floatFromInt(self.size.cell.width);
-        break :x .accumulate(&self.mouse.pending_scroll_x, xoff, cell_size);
-    };
-
-    // log.info("SCROLL: delta_y={} delta_x={}", .{ y.delta, x.delta });
-
     {
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
+        const t = &self.io.terminal;
+        const route: ScrollRoute = if (self.isMouseReporting())
+            .mouse_report
+        else if (t.screens.active_key == .alternate and t.flags.mouse_event == .none and
+            t.modes.get(.mouse_alternate_scroll))
+            .alternate_keys
+        else
+            .viewport;
+        if (!self.mouse.scroll.prepare(route, t.mouse_event_generation, self.user_input_blocked)) return;
+
+        const y: ScrollAmount = if (yoff == 0) .{} else y: {
+            // We use cell_size to determine if we have accumulated enough to trigger a scroll
+            const cell_size: f64 = @floatFromInt(self.size.cell.height);
+
+            // If we have precision scroll, yoff is the number of pixels to scroll. In non-precision
+            // scroll, yoff is the number of wheel ticks. Some mice are capable of reporting fractional
+            // wheel ticks, which don't necessarily get reported as precision scrolls. We normalize all
+            // scroll events to pixels by multiplying the wheel tick value and the cell size. This means
+            // that a wheel tick of 1 results in single scroll event.
+            const yoff_adjusted: f64 = if (scroll_mods.precision)
+                yoff * self.config.mouse_scroll_multiplier.precision
+            else yoff_adjusted: {
+                if (comptime builtin.target.os.tag.isDarwin()) {
+                    // Round out the yoff to an absolute minimum of 1. macos tries to
+                    // simulate precision scrolling with non precision events by
+                    // ramping up the magnitude of the offsets as it detects faster
+                    // scrolling. Single click (very slow) scrolls are reported with a
+                    // magnitude of 0.1 which would normally require a few clicks
+                    // before we register an actual scroll event (depending on cell
+                    // height and the mouse_scroll_multiplier setting).
+                    const yoff_max: f64 = if (yoff > 0)
+                        @max(yoff, 1)
+                    else
+                        @min(yoff, -1);
+
+                    break :yoff_adjusted yoff_max * cell_size * self.config.mouse_scroll_multiplier.discrete;
+                } else {
+                    break :yoff_adjusted yoff * cell_size * self.config.mouse_scroll_multiplier.discrete;
+                }
+            };
+
+            break :y .accumulate(&self.mouse.scroll.y, yoff_adjusted, cell_size);
+        };
+
+        // Non-precision horizontal scrolls are whole ticks, so only precision
+        // scrolls accumulate.
+        const x: ScrollAmount = if (xoff == 0) .{} else x: {
+            if (!scroll_mods.precision) {
+                const x_delta_isize: isize = @intFromFloat(@round(xoff));
+                break :x .{ .delta = x_delta_isize };
+            }
+
+            const cell_size: f64 = @floatFromInt(self.size.cell.width);
+            break :x .accumulate(&self.mouse.scroll.x, xoff, cell_size);
+        };
+
+        // log.info("SCROLL: delta_y={} delta_x={}", .{ y.delta, x.delta });
 
         // If we have an active mouse reporting mode, clear the selection.
         // The selection can occur if the user uses the shift mod key to
         // override mouse grabbing from the window.
-        if (self.isMouseReporting()) {
+        if (route == .mouse_report) {
             try self.clearSelection();
         }
 
@@ -3769,11 +3830,8 @@ pub fn scrollCallback(
         // we convert to cursor keys. This only happens if we're:
         // (1) alt screen (2) no explicit mouse reporting and (3) alt
         // scroll mode enabled.
-        if (self.io.terminal.screens.active_key == .alternate and
-            self.io.terminal.flags.mouse_event == .none and
-            self.io.terminal.modes.get(.mouse_alternate_scroll))
-        {
-            if (y.delta != 0 and !self.user_input_blocked) {
+        if (route == .alternate_keys) {
+            if (y.delta != 0) {
                 // When we send mouse events as cursor keys we always
                 // clear the selection.
                 try self.clearSelection();
@@ -3804,10 +3862,10 @@ pub fn scrollCallback(
         // the normal logic.
 
         // If we're scrolling up or down, then send a mouse event.
-        if (self.isMouseReporting()) {
+        if (route == .mouse_report) {
             for (0..@abs(y.delta)) |_| {
                 const pos = try self.rt_surface.getCursorPos();
-                self.mouseReport(switch (y.direction()) {
+                _ = self.mouseReport(switch (y.direction()) {
                     .up_right => .four,
                     .down_left => .five,
                 }, .press, self.mouse.mods, pos);
@@ -3815,7 +3873,7 @@ pub fn scrollCallback(
 
             for (0..@abs(x.delta)) |_| {
                 const pos = try self.rt_surface.getCursorPos();
-                self.mouseReport(switch (x.direction()) {
+                _ = self.mouseReport(switch (x.direction()) {
                     .up_right => .six,
                     .down_left => .seven,
                 }, .press, self.mouse.mods, pos);
@@ -3893,8 +3951,9 @@ fn mouseReport(
     action: input.MouseAction,
     mods: input.Mods,
     pos: apprt.CursorPos,
-) void {
-    if (self.user_input_blocked) return;
+) bool {
+    self.mouse.followReportingMode(self.io.terminal.mouse_event_generation);
+    if (self.user_input_blocked or self.readonly) return false;
     // Mouse reporting must be enabled by both config and terminal state
     assert(self.config.mouse_reporting);
     assert(self.io.terminal.flags.mouse_event != .none);
@@ -3908,13 +3967,7 @@ fn mouseReport(
         );
 
         // Whether any button is pressed at all.
-        opts.any_button_pressed = pressed: {
-            for (self.mouse.click_state) |state| {
-                if (state != .release) break :pressed true;
-            }
-
-            break :pressed false;
-        };
+        opts.any_button_pressed = self.mouse.reported_buttons.count() != 0;
 
         // Keep track of our last reported viewport cell for event
         // deduplication.
@@ -3940,16 +3993,17 @@ fn mouseReport(
             // does, let's log it and return. No need to crash upstreams.
             // In the future we may want to fall back to allocation.
             log.warn("failed to encode mouse event err={}", .{err});
-            return;
+            return false;
         },
     };
     const written = writer.buffered();
-    if (written.len == 0) return;
+    if (written.len == 0) return false;
 
     self.queueIo(.{ .write_small = .{
         .data = data,
         .len = @intCast(written.len),
     } }, .locked);
+    return true;
 }
 
 /// Returns true if the shift modifier is allowed to be captured by modifier
@@ -4010,9 +4064,16 @@ pub fn mouseButtonCallback(
         defer self.queueRender() catch {};
     }
 
-    // Always record our latest mouse state
-    self.mouse.click_state[@intCast(@backingInt(button))] = if (self.user_input_blocked and
-        self.mouseReportingActive()) .release else action;
+    const local_left_release = button == .left and action == .release and self.mouse.local_left_down;
+    if (button == .left and action == .release) self.mouse.local_left_down = false;
+    var reported_release = false;
+    if (action == .release) {
+        self.renderer_state.mutex.lockUncancelable(global.io());
+        defer self.renderer_state.mutex.unlock(global.io());
+        self.mouse.followReportingMode(self.io.terminal.mouse_event_generation);
+        reported_release = self.mouse.reported_buttons.contains(button);
+        self.mouse.reported_buttons.remove(button);
+    }
 
     // Always show the mouse again if it is hidden
     if (self.mouse.hidden) self.showMouse();
@@ -4053,12 +4114,13 @@ pub fn mouseButtonCallback(
             }
 
             const pos = try self.rt_surface.getCursorPos();
+            self.mouse.local_left_down = true;
             try self.cursorPosCallback(pos, null);
             return true;
         }
     }
 
-    if (button == .left and action == .release) {
+    if (local_left_release) {
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
 
@@ -4143,6 +4205,8 @@ pub fn mouseButtonCallback(
             // If we have shift-pressed and we aren't allowed to capture it,
             // then we do not do a mouse report.
             if (mods.shift and !shift_capture) break :report;
+            if (self.user_input_blocked) return true;
+            if (action == .release and !reported_release) return true;
 
             // In any other mouse button scenario without shift pressed we
             // clear the selection since the underlying application can handle
@@ -4161,12 +4225,13 @@ pub fn mouseButtonCallback(
                 .release => .release,
             };
 
-            self.mouseReport(
+            const sent = self.mouseReport(
                 button,
                 report_action,
                 self.mouse.mods,
                 pos,
             );
+            if (sent and action == .press) self.mouse.reported_buttons.insert(button);
 
             // If we're doing mouse reporting, we do not support any other
             // selection or highlighting.
@@ -4177,6 +4242,7 @@ pub fn mouseButtonCallback(
     // For left button clicks we always record some information for
     // selection/highlighting purposes.
     if (button == .left and action == .press) click: {
+        self.mouse.local_left_down = true;
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
         const t: *terminal.Terminal = self.renderer_state.terminal;
@@ -4717,8 +4783,7 @@ pub fn mousePressureCallback(
     // button is already down. Treat it as the platform text-selection
     // affordance: select the pressed word, then consume the active gesture so
     // further cursor motion doesn't drag the selection.
-    const left_idx = @backingInt(input.MouseButton.left);
-    if (self.mouse.click_state[left_idx] == .press and
+    if (self.mouse.local_left_down and
         stage == .deep)
     select: {
         self.renderer_state.mutex.lockUncancelable(global.io());
@@ -4857,24 +4922,21 @@ pub fn cursorPosCallback(
     }
 
     // Do a mouse report
+    self.mouse.followReportingMode(self.io.terminal.mouse_event_generation);
     if (self.isMouseReporting()) report: {
         // Shift overrides mouse "grabbing" in the window, taken from Kitty.
         // This only applies if there is a mouse button pressed so that
         // movement reports are not affected.
         if (self.mouse.mods.shift and !self.mouseShiftCapture(false)) {
-            for (self.mouse.click_state) |state| {
-                if (state != .release) break :report;
-            }
+            if (self.mouse.local_left_down or self.mouse.reported_buttons.count() != 0) break :report;
         }
 
         // We use the first mouse button we find pressed in order to report
         // since the spec (afaict) does not say...
-        const button: ?input.MouseButton = button: for (self.mouse.click_state, 0..) |state, i| {
-            if (state == .press)
-                break :button @fromBackingInt(@intCast(i));
-        } else null;
+        var reported = self.mouse.reported_buttons.iterator();
+        const button = reported.next();
 
-        self.mouseReport(button, .motion, self.mouse.mods, pos);
+        _ = self.mouseReport(button, .motion, self.mouse.mods, pos);
 
         // A link we were over may have lost its highlight above, and
         // the report's write doesn't redraw.
@@ -4886,7 +4948,7 @@ pub fn cursorPosCallback(
     }
 
     // Handle cursor position for text selection
-    if (self.mouse.click_state[@backingInt(input.MouseButton.left)] == .press) select: {
+    if (self.mouse.local_left_down) select: {
         // Left click pressed but count zero can happen if mouse reporting is on.
         // In this scenario, we mark the click state because we need that to
         // properly make some mouse reports, but we don't keep track of the
@@ -6814,14 +6876,49 @@ test "paused user input classifies text and paste bindings" {
     try testing.expect(!bindingRequiresUserInput(try input.Binding.Action.parse("clear_screen")));
 }
 
-test "Mouse.click_state holds every button" {
+test "file drop input keeps local selection out of mouse tracking across modes" {
     var mouse: Mouse = .{};
-    inline for (@typeInfo(input.MouseButton).@"enum".field_values) |value| {
-        mouse.click_state[@intCast(value)] = .press;
+    mouse.local_left_down = true;
+    mouse.followReportingMode(1);
+    try std.testing.expectEqual(0, mouse.reported_buttons.count());
+    mouse.reported_buttons.insert(.right);
+    mouse.followReportingMode(1);
+    try std.testing.expect(mouse.reported_buttons.contains(.right));
+    mouse.followReportingMode(3); // Tracking turned off and then on again.
+    try std.testing.expectEqual(0, mouse.reported_buttons.count());
+    try std.testing.expect(mouse.local_left_down);
+}
+
+test "file drop input ignores terminal scroll remainder while blocked" {
+    var scroll: ScrollRemainder = .{};
+    for ([_]ScrollRoute{ .mouse_report, .alternate_keys }) |route| {
+        try std.testing.expect(scroll.prepare(route, 1, false));
+        scroll.x = 8;
+        scroll.y = -8;
+        try std.testing.expect(!scroll.prepare(route, 1, true));
+        try std.testing.expect(scroll.prepare(route, 1, false));
+        try std.testing.expectEqual(0, ScrollAmount.accumulate(&scroll.y, -3, 10).delta);
+        try std.testing.expectEqual(0, ScrollAmount.accumulate(&scroll.x, 3, 10).delta);
     }
-    for (mouse.click_state) |state| {
-        try std.testing.expectEqual(.press, state);
-    }
+    try std.testing.expect(scroll.prepare(.viewport, 1, true));
+    scroll.y = 9;
+    try std.testing.expect(scroll.prepare(.viewport, 1, true));
+    try std.testing.expectEqual(1, ScrollAmount.accumulate(&scroll.y, 2, 10).delta);
+}
+
+test "file drop input emits a focus release without pending text" {
+    const event = makeFocusRelease(.{ .key = .enter, .action = .press, .utf8 = "pending text" });
+    try std.testing.expectEqual(.release, event.action);
+    try std.testing.expectEqual(.enter, event.key);
+    try std.testing.expectEqualStrings("", event.utf8);
+    var buf: [128]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    try input.key_encode.encode(&writer, event, .{});
+    try std.testing.expectEqualStrings("", writer.buffered());
+    try input.key_encode.encode(&writer, event, .{
+        .kitty_flags = .{ .disambiguate = true, .report_events = true, .report_all = true },
+    });
+    try std.testing.expectEqualStrings("\x1b[13;1:3u", writer.buffered());
 }
 
 test "promptClickRelativeRow" {

@@ -2163,30 +2163,30 @@ pub const Handler = struct {
 
             .mouse_event_x10 => {
                 if (enabled) {
-                    self.terminal.flags.mouse_event = .x10;
+                    self.terminal.setMouseEvent(.x10);
                 } else {
-                    self.terminal.flags.mouse_event = .none;
+                    self.terminal.setMouseEvent(.none);
                 }
             },
             .mouse_event_normal => {
                 if (enabled) {
-                    self.terminal.flags.mouse_event = .normal;
+                    self.terminal.setMouseEvent(.normal);
                 } else {
-                    self.terminal.flags.mouse_event = .none;
+                    self.terminal.setMouseEvent(.none);
                 }
             },
             .mouse_event_button => {
                 if (enabled) {
-                    self.terminal.flags.mouse_event = .button;
+                    self.terminal.setMouseEvent(.button);
                 } else {
-                    self.terminal.flags.mouse_event = .none;
+                    self.terminal.setMouseEvent(.none);
                 }
             },
             .mouse_event_any => {
                 if (enabled) {
-                    self.terminal.flags.mouse_event = .any;
+                    self.terminal.setMouseEvent(.any);
                 } else {
-                    self.terminal.flags.mouse_event = .none;
+                    self.terminal.setMouseEvent(.none);
                 }
             },
 
