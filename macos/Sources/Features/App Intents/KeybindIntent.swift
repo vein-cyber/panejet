@@ -23,15 +23,16 @@ struct KeybindIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult & ReturnsValue<Bool> {
+        let target = terminal.automationTarget
         guard await requestIntentPermission() else {
             throw GhosttyIntentError.permissionDenied
         }
 
-        guard let surface = terminal.surfaceModel else {
+        guard let (surface, allowsInput) = terminal.resolveAutomationTarget(target) else {
             throw GhosttyIntentError.surfaceNotFound
         }
 
-        let performed = surface.perform(action: action)
+        let performed = surface.withUserInput(allowed: allowsInput) { surface.perform(action: action) }
         return .result(value: performed)
     }
 }

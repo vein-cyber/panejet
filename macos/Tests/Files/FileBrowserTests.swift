@@ -5,6 +5,29 @@ import Testing
 @testable import Ghostty
 
 struct FileBrowserTests {
+    @MainActor @Test func automationKeepsItsSurfaceAndInputPermitAcrossPermissionWait() {
+        let surface = NSObject()
+        let otherSurface = NSObject()
+        var input = TerminalFileDropInput<String>()
+        let otherInput = TerminalFileDropInput<String>()
+        let old = TerminalAutomationTarget(surface, permit: input.externalInputPermit)
+        let other = TerminalAutomationTarget(otherSurface, permit: otherInput.externalInputPermit)
+
+        input.begin()
+        let duringPause = TerminalAutomationTarget(surface, permit: input.externalInputPermit)
+        #expect(old.resolve(surface, permit: input.externalInputPermit)?.allowsInput == false)
+        #expect(other.resolve(otherSurface, permit: otherInput.externalInputPermit)?.allowsInput == true)
+        input.fail(.sourceChanged)
+        input.resume()
+        #expect(old.resolve(surface, permit: input.externalInputPermit)?.allowsInput == false)
+        #expect(duringPause.resolve(surface, permit: input.externalInputPermit)?.allowsInput == false)
+        #expect(old.resolve(otherSurface, permit: otherInput.externalInputPermit) == nil)
+
+        let fresh = TerminalAutomationTarget(surface, permit: input.externalInputPermit)
+        #expect(fresh.resolve(surface, permit: input.externalInputPermit)?.allowsInput == true)
+        #expect(other.resolve(otherSurface, permit: otherInput.externalInputPermit)?.allowsInput == true)
+    }
+
     @Test func successfulTerminalDropEmitsThePathBeforeTheQueuedKeysOnce() {
         var input = TerminalFileDropInput<String>()
         input.begin()

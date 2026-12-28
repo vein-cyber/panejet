@@ -20,6 +20,28 @@ extension Ghostty {
             surface
         }
 
+        var userInputBlocked = false {
+            didSet { updateUserInputBlock() }
+        }
+        private var restrictedInputDepth = 0
+
+        private func updateUserInputBlock() {
+            ghostty_surface_set_user_input_blocked(surface, userInputBlocked || restrictedInputDepth > 0)
+        }
+
+        /// Keep local actions available while preventing this invocation from
+        /// writing input to the terminal. The core checks live mouse modes.
+        func withUserInput<T>(allowed: Bool, _ body: () -> T) -> T {
+            guard !allowed else { return body() }
+            restrictedInputDepth += 1
+            updateUserInputBlock()
+            defer {
+                restrictedInputDepth -= 1
+                updateUserInputBlock()
+            }
+            return body()
+        }
+
         /// Initialize from the C structure.
         init(cSurface: ghostty_surface_t) {
             self.surface = cSurface

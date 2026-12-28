@@ -896,6 +896,7 @@ extension Ghostty {
             let id = UUID()
             let expires = ContinuousClock.now + .seconds(2)
             fileDropInput.begin()
+            surfaceModel?.userInputBlocked = true
             pendingFileDrop = PendingFileDrop(id: id, isCurrent: { [weak window] surface in
                 guard let window else { return false }
                 return surface.window === window && window.isKeyWindow && window.firstResponder === surface &&
@@ -937,6 +938,7 @@ extension Ghostty {
         func resumeFileDropInput() {
             fileDropInput.resume()
             fileDropInputPaused = false
+            surfaceModel?.userInputBlocked = false
             window?.makeFirstResponder(self)
         }
 
@@ -947,9 +949,11 @@ extension Ghostty {
             let output = fileDropInput.finish(path: text)
             guard fileDropInput.failure == nil else { pauseFileDropInput(); return }
             stopFileDropVerification()
+            model.userInputBlocked = false
             for event in output {
                 guard pending.isCurrent(self) else {
                     fileDropInput.fail(.focusChanged)
+                    model.userInputBlocked = true
                     pauseFileDropInput()
                     break
                 }

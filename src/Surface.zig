@@ -177,6 +177,10 @@ selection_scroll_active: bool = false,
 /// always enabled in this state.
 readonly: bool = false,
 
+/// Temporarily prevent user input while the host verifies a file drop.
+/// Terminal protocol replies and local UI operations remain available.
+user_input_blocked: bool = false,
+
 /// Used to send notifications that long running commands have finished.
 /// Requires that shell integration be active. Should represent a nanosecond
 /// precision timestamp. It does not necessarily need to correspond to the
@@ -2841,6 +2845,7 @@ pub fn keyCallback(
     self: *Surface,
     event_orig: input.KeyEvent,
 ) !InputEffect {
+    if (self.user_input_blocked) return .consumed;
     // log.warn("text keyCallback event={}", .{event_orig});
 
     // Apply key remappings to transform modifiers before any processing.
@@ -3471,6 +3476,7 @@ fn encodeKeyOpts(self: *const Surface) input.key_encode.Options {
 /// if bracketed mode is on this will do a bracketed paste. Otherwise,
 /// this will filter newlines to '\r'.
 pub fn textCallback(self: *Surface, text: []const u8) !void {
+    if (self.user_input_blocked) return;
     // Crash metadata in case we crash in here
     crash.sentry.thread_state = self.crashThreadState();
     defer crash.sentry.thread_state = null;
@@ -3767,7 +3773,7 @@ pub fn scrollCallback(
             self.io.terminal.flags.mouse_event == .none and
             self.io.terminal.modes.get(.mouse_alternate_scroll))
         {
-            if (y.delta != 0) {
+            if (y.delta != 0 and !self.user_input_blocked) {
                 // When we send mouse events as cursor keys we always
                 // clear the selection.
                 try self.clearSelection();
@@ -3888,6 +3894,7 @@ fn mouseReport(
     mods: input.Mods,
     pos: apprt.CursorPos,
 ) void {
+    if (self.user_input_blocked) return;
     // Mouse reporting must be enabled by both config and terminal state
     assert(self.config.mouse_reporting);
     assert(self.io.terminal.flags.mouse_event != .none);
@@ -4004,7 +4011,8 @@ pub fn mouseButtonCallback(
     }
 
     // Always record our latest mouse state
-    self.mouse.click_state[@intCast(@backingInt(button))] = action;
+    self.mouse.click_state[@intCast(@backingInt(button))] = if (self.user_input_blocked and
+        self.mouseReportingActive()) .release else action;
 
     // Always show the mouse again if it is hidden
     if (self.mouse.hidden) self.showMouse();
@@ -4118,10 +4126,12 @@ pub fn mouseButtonCallback(
         // Handle prompt clicking. If we released our mouse on a prompt
         // and we support some kind of click events, then we need to
         // move to it.
-        if (self.maybePromptClick()) |handled| {
-            if (handled) return true;
-        } else |err| {
-            log.warn("error processing prompt click err={}", .{err});
+        if (!self.user_input_blocked) {
+            if (self.maybePromptClick()) |handled| {
+                if (handled) return true;
+            } else |err| {
+                log.warn("error processing prompt click err={}", .{err});
+            }
         }
     }
 
@@ -5015,6 +5025,7 @@ fn showMouse(self: *Surface) void {
 /// will ever return false. We can expand this in the future if it becomes
 /// useful. We did previous/next tab so we could implement #498.
 pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool {
+    if (self.user_input_blocked and bindingRequiresUserInput(action)) return false;
     // Forward app-scoped actions to the app. Some app-scoped actions are
     // special-cased here because they do some special things when performed
     // from the surface.
@@ -5428,7 +5439,7 @@ pub fn performBindingAction(self: *Surface, action: input.Binding.Action) !bool 
             }
 
             self.queueIo(.{
-                .clear_screen = .{ .history = true },
+                .clear_screen = .{ .history = true, .repaint_prompt = !self.user_input_blocked },
             }, .unlocked);
         },
 
@@ -5901,6 +5912,23 @@ fn closingAction(action: input.Binding.Action) bool {
     };
 }
 
+/// Actions that cannot run without sending user input. Actions with local
+/// behavior as well, such as clearing the screen, gate individual writes.
+fn bindingRequiresUserInput(action: input.Binding.Action) bool {
+    return switch (action) {
+        .csi,
+        .esc,
+        .text,
+        .cursor_key,
+        .end_key_sequence,
+        .paste_from_clipboard,
+        .paste_from_selection,
+        => true,
+        .write_screen_file, .write_scrollback_file, .write_selection_file => |mode| mode.action == .paste,
+        else => false,
+    };
+}
+
 /// The portion of the screen to write for writeScreenFile.
 const WriteScreenLoc = enum {
     screen, // Full screen
@@ -6290,6 +6318,7 @@ fn startClipboardRequest(
     loc: apprt.Clipboard,
     req: apprt.ClipboardRequest,
 ) !apprt.ClipboardReadResult {
+    if (self.user_input_blocked and req == .paste) return .unavailable;
     const effective_req: apprt.ClipboardRequest = switch (req) {
         .paste => |clipboard| effective: {
             // Snapshot the mode before asking the apprt for clipboard data.
@@ -6335,7 +6364,7 @@ fn completeClipboardPaste(
     data: []const u8,
     allow_unsafe: bool,
 ) !void {
-    if (data.len == 0) return;
+    if (self.user_input_blocked or data.len == 0) return;
 
     const encode_opts: input.paste.Options = encode_opts: {
         self.renderer_state.mutex.lockUncancelable(global.io());
@@ -6418,7 +6447,7 @@ fn completeClipboardPasteEvent(
     clipboard: apprt.Clipboard,
     available: []const []const u8,
 ) !bool {
-    if (self.readonly) return false;
+    if (self.readonly or self.user_input_blocked) return false;
 
     const kitty_clipboard = terminal.kitty.clipboard;
     const location: terminal.clipboard.Location = switch (clipboard) {
@@ -6761,6 +6790,28 @@ test "queueIo frees allocated writes in readonly mode" {
         .alloc = testing.allocator,
         .data = data,
     } }, .unlocked);
+}
+
+test "paused user input classifies text and paste bindings" {
+    const testing = std.testing;
+    for ([_][]const u8{
+        "text:marker",
+        "csi:A",
+        "esc:A",
+        "paste_from_clipboard",
+        "paste_from_selection",
+        "write_screen_file:paste",
+        "write_scrollback_file:paste",
+        "write_selection_file:paste",
+        "end_key_sequence",
+    }) |value| {
+        const action = try input.Binding.Action.parse(value);
+        try testing.expect(bindingRequiresUserInput(action));
+    }
+    try testing.expect(!bindingRequiresUserInput(try input.Binding.Action.parse("scroll_page_up")));
+    try testing.expect(!bindingRequiresUserInput(try input.Binding.Action.parse("write_screen_file:copy")));
+    try testing.expect(!bindingRequiresUserInput(try input.Binding.Action.parse("new_tab")));
+    try testing.expect(!bindingRequiresUserInput(try input.Binding.Action.parse("clear_screen")));
 }
 
 test "Mouse.click_state holds every button" {

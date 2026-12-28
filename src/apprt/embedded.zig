@@ -2315,6 +2315,10 @@ pub const CAPI = struct {
         return surface.core_surface.mouseCaptured();
     }
 
+    export fn ghostty_surface_set_user_input_blocked(surface: *Surface, blocked: bool) void {
+        surface.core_surface.user_input_blocked = blocked;
+    }
+
     /// Tell the surface that it needs to schedule a render
     export fn ghostty_surface_mouse_button(
         surface: *Surface,

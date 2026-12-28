@@ -602,7 +602,7 @@ pub fn resetSynchronizedOutput(self: *Termio) void {
 }
 
 /// Clear the screen.
-pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
+pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool, repaint_prompt: bool) !void {
     {
         self.renderer_state.mutex.lockUncancelable(global.io());
         defer self.renderer_state.mutex.unlock(global.io());
@@ -645,6 +645,8 @@ pub fn clearScreen(self: *Termio, td: *ThreadData, history: bool) !void {
 
         // At a prompt, we want to first fully clear the screen, and then after
         // send a FF (0x0C) to the shell so that it can repaint the screen.
+        // Keep the command visible when the caller cannot request a repaint.
+        if (!repaint_prompt) return;
         //
         // Here a complete erase scrolls the screen into the scrollback
         // rather than erasing it (see Terminal.eraseDisplay), so the

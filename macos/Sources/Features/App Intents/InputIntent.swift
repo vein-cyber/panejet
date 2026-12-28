@@ -31,15 +31,15 @@ struct InputTextIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        let permit = terminal.surfaceView?.externalInputPermit
+        let target = terminal.automationTarget
         guard await requestIntentPermission() else {
             throw GhosttyIntentError.permissionDenied
         }
 
-        guard let view = terminal.surfaceView, let surface = view.surfaceModel else {
+        guard let (surface, allowsInput) = terminal.resolveAutomationTarget(target) else {
             throw GhosttyIntentError.surfaceNotFound
         }
-        guard let permit, view.externalInputPermit == permit else { throw GhosttyIntentError.inputPaused }
+        guard allowsInput else { throw GhosttyIntentError.inputPaused }
 
         surface.sendText(text)
         return .result()
@@ -85,15 +85,15 @@ struct KeyEventIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
-        let permit = terminal.surfaceView?.externalInputPermit
+        let target = terminal.automationTarget
         guard await requestIntentPermission() else {
             throw GhosttyIntentError.permissionDenied
         }
 
-        guard let view = terminal.surfaceView, let surface = view.surfaceModel else {
+        guard let (surface, allowsInput) = terminal.resolveAutomationTarget(target) else {
             throw GhosttyIntentError.surfaceNotFound
         }
-        guard let permit, view.externalInputPermit == permit else { throw GhosttyIntentError.inputPaused }
+        guard allowsInput else { throw GhosttyIntentError.inputPaused }
 
         // Convert KeyEventMods array to Ghostty.Input.Mods
         let ghosttyMods = mods.reduce(Ghostty.Input.Mods()) { result, mod in
@@ -151,11 +151,12 @@ struct MouseButtonIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
+        let target = terminal.automationTarget
         guard await requestIntentPermission() else {
             throw GhosttyIntentError.permissionDenied
         }
 
-        guard let surface = terminal.surfaceModel else {
+        guard let (surface, allowsInput) = terminal.resolveAutomationTarget(target) else {
             throw GhosttyIntentError.surfaceNotFound
         }
 
@@ -169,7 +170,7 @@ struct MouseButtonIntent: AppIntent {
             button: button,
             mods: ghosttyMods
         )
-        surface.sendMouseButton(mouseEvent)
+        surface.withUserInput(allowed: allowsInput) { surface.sendMouseButton(mouseEvent) }
 
         return .result()
     }
@@ -214,11 +215,12 @@ struct MousePosIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
+        let target = terminal.automationTarget
         guard await requestIntentPermission() else {
             throw GhosttyIntentError.permissionDenied
         }
 
-        guard let surface = terminal.surfaceModel else {
+        guard let (surface, allowsInput) = terminal.resolveAutomationTarget(target) else {
             throw GhosttyIntentError.surfaceNotFound
         }
 
@@ -232,7 +234,7 @@ struct MousePosIntent: AppIntent {
             y: y,
             mods: ghosttyMods
         )
-        surface.sendMousePos(mousePosEvent)
+        surface.withUserInput(allowed: allowsInput) { surface.sendMousePos(mousePosEvent) }
 
         return .result()
     }
@@ -284,11 +286,12 @@ struct MouseScrollIntent: AppIntent {
 
     @MainActor
     func perform() async throws -> some IntentResult {
+        let target = terminal.automationTarget
         guard await requestIntentPermission() else {
             throw GhosttyIntentError.permissionDenied
         }
 
-        guard let surface = terminal.surfaceModel else {
+        guard let (surface, allowsInput) = terminal.resolveAutomationTarget(target) else {
             throw GhosttyIntentError.surfaceNotFound
         }
 
@@ -297,7 +300,7 @@ struct MouseScrollIntent: AppIntent {
             y: y,
             mods: .init(precision: precision, momentum: momentum)
         )
-        surface.sendMouseScroll(scrollEvent)
+        surface.withUserInput(allowed: allowsInput) { surface.sendMouseScroll(scrollEvent) }
 
         return .result()
     }

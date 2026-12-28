@@ -21,6 +21,24 @@ struct TerminalExternalInputRequest {
     }
 }
 
+/// A permission prompt must not retarget or renew the input permission of
+/// an automation request issued against an earlier terminal state.
+@MainActor
+struct TerminalAutomationTarget<T: AnyObject> {
+    private weak var target: T?
+    private let permit: UUID?
+
+    init(_ target: T?, permit: UUID?) {
+        self.target = target
+        self.permit = permit
+    }
+
+    func resolve(_ current: T?, permit currentPermit: UUID?) -> (target: T, allowsInput: Bool)? {
+        guard let target, target === current else { return nil }
+        return (target, permit != nil && permit == currentPermit)
+    }
+}
+
 struct TerminalFileDropInput<Input> {
     enum SubmitKey: UInt16, CaseIterable { case returnKey = 36, keypadEnter = 76 }
     enum Output {
