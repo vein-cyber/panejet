@@ -5,13 +5,24 @@ import Testing
 @testable import Ghostty
 
 struct FileBrowserTests {
-    @MainActor @Test func automationKeepsItsSurfaceAndInputPermitAcrossPermissionWait() {
+    @MainActor @Test func automationKeepsItsSurfaceAndInputPermitAcrossPermissionWait() async {
         let surface = NSObject()
         let otherSurface = NSObject()
         var input = TerminalFileDropInput<String>()
         let otherInput = TerminalFileDropInput<String>()
         let old = TerminalAutomationTarget(surface, permit: input.externalInputPermit)
         let other = TerminalAutomationTarget(otherSurface, permit: otherInput.externalInputPermit)
+        let (permission, authorization) = AsyncStream<Void>.makeStream()
+        let (requestStarted, start) = AsyncStream<Void>.makeStream()
+        let waiting = Task<Bool?, Never> { @MainActor in
+            start.yield()
+            start.finish()
+            for await _ in permission {
+                return old.resolve(surface, permit: input.externalInputPermit)?.allowsInput
+            }
+            return nil
+        }
+        for await _ in requestStarted { break }
 
         input.begin()
         let duringPause = TerminalAutomationTarget(surface, permit: input.externalInputPermit)
@@ -19,6 +30,10 @@ struct FileBrowserTests {
         #expect(other.resolve(otherSurface, permit: otherInput.externalInputPermit)?.allowsInput == true)
         input.fail(.sourceChanged)
         input.resume()
+        authorization.yield()
+        authorization.finish()
+        let allowedAfterAuthorization = await waiting.value
+        #expect(allowedAfterAuthorization == false)
         #expect(old.resolve(surface, permit: input.externalInputPermit)?.allowsInput == false)
         #expect(duringPause.resolve(surface, permit: input.externalInputPermit)?.allowsInput == false)
         #expect(old.resolve(otherSurface, permit: otherInput.externalInputPermit) == nil)
