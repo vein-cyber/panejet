@@ -26,7 +26,8 @@ extension Ghostty {
         private var restrictedInputDepth = 0
 
         private func updateUserInputBlock() {
-            ghostty_surface_set_user_input_blocked(surface, userInputBlocked || restrictedInputDepth > 0)
+            let restricted = restrictedInputDepth > 0
+            ghostty_surface_set_user_input_blocked(surface, userInputBlocked || restricted, restricted)
         }
 
         /// Keep local actions available while preventing this invocation from

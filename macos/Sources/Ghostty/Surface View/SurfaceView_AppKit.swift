@@ -1425,7 +1425,9 @@ extension Ghostty {
         }
 
         override func keyUp(with event: NSEvent) {
-            if holdFileDropInput(.event(event)) { return }
+            // The core only releases keys whose presses it has seen. Keep the
+            // event for replay too, in case its press is still in this buffer.
+            _ = holdFileDropInput(.event(event))
             _ = keyAction(GHOSTTY_ACTION_RELEASE, event: event)
         }
 
@@ -1593,7 +1595,6 @@ extension Ghostty {
         }
 
         override func flagsChanged(with event: NSEvent) {
-            if holdFileDropInput(.event(event)) { return }
             let mod: UInt32
             switch event.keyCode {
             case 0x39: mod = GHOSTTY_MODS_CAPS.rawValue
@@ -1603,9 +1604,6 @@ extension Ghostty {
             case 0x37, 0x36: mod = GHOSTTY_MODS_SUPER.rawValue
             default: return
             }
-
-            // If we're in the middle of a preedit, don't do anything with mods.
-            if hasMarkedText() { return }
 
             // The keyAction function will do this AGAIN below which sucks to repeat
             // but this is super cheap and flagsChanged isn't that common.
@@ -1620,12 +1618,20 @@ extension Ghostty {
                 // event with the opposite modifier still held.
                 let sidePressed: Bool
                 switch event.keyCode {
+                case 0x38:
+                    sidePressed = event.modifierFlags.rawValue & UInt(NX_DEVICELSHIFTKEYMASK) != 0
                 case 0x3C:
                     sidePressed = event.modifierFlags.rawValue & UInt(NX_DEVICERSHIFTKEYMASK) != 0
+                case 0x3B:
+                    sidePressed = event.modifierFlags.rawValue & UInt(NX_DEVICELCTLKEYMASK) != 0
                 case 0x3E:
                     sidePressed = event.modifierFlags.rawValue & UInt(NX_DEVICERCTLKEYMASK) != 0
+                case 0x3A:
+                    sidePressed = event.modifierFlags.rawValue & UInt(NX_DEVICELALTKEYMASK) != 0
                 case 0x3D:
                     sidePressed = event.modifierFlags.rawValue & UInt(NX_DEVICERALTKEYMASK) != 0
+                case 0x37:
+                    sidePressed = event.modifierFlags.rawValue & UInt(NX_DEVICELCMDKEYMASK) != 0
                 case 0x36:
                     sidePressed = event.modifierFlags.rawValue & UInt(NX_DEVICERCMDKEYMASK) != 0
                 default:
@@ -1637,6 +1643,11 @@ extension Ghostty {
                 }
             }
 
+            if holdFileDropInput(.event(event)) {
+                if action != GHOSTTY_ACTION_RELEASE { return }
+            } else if hasMarkedText() {
+                return
+            }
             _ = keyAction(action, event: event)
         }
 
