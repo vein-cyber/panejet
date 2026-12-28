@@ -55,6 +55,19 @@ struct TerminalEntity: AppEntity {
         surfaceView?.surfaceModel
     }
 
+    @MainActor
+    var automationTarget: TerminalAutomationTarget<Ghostty.Surface> {
+        let view = surfaceView
+        return TerminalAutomationTarget(view?.surfaceModel, permit: view?.externalInputPermit)
+    }
+
+    @MainActor
+    func resolveAutomationTarget(_ target: TerminalAutomationTarget<Ghostty.Surface>)
+        -> (target: Ghostty.Surface, allowsInput: Bool)? {
+        let view = surfaceView
+        return target.resolve(view?.surfaceModel, permit: view?.externalInputPermit)
+    }
+
     static var defaultQuery = TerminalQuery()
 
     @MainActor

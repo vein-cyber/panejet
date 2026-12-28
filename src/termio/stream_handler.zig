@@ -775,37 +775,37 @@ pub const StreamHandler = struct {
 
             .mouse_event_x10 => {
                 if (enabled) {
-                    self.terminal.flags.mouse_event = .x10;
+                    self.terminal.setMouseEvent(.x10);
                     try self.setMouseShape(.default);
                 } else {
-                    self.terminal.flags.mouse_event = .none;
+                    self.terminal.setMouseEvent(.none);
                     try self.setMouseShape(.text);
                 }
             },
             .mouse_event_normal => {
                 if (enabled) {
-                    self.terminal.flags.mouse_event = .normal;
+                    self.terminal.setMouseEvent(.normal);
                     try self.setMouseShape(.default);
                 } else {
-                    self.terminal.flags.mouse_event = .none;
+                    self.terminal.setMouseEvent(.none);
                     try self.setMouseShape(.text);
                 }
             },
             .mouse_event_button => {
                 if (enabled) {
-                    self.terminal.flags.mouse_event = .button;
+                    self.terminal.setMouseEvent(.button);
                     try self.setMouseShape(.default);
                 } else {
-                    self.terminal.flags.mouse_event = .none;
+                    self.terminal.setMouseEvent(.none);
                     try self.setMouseShape(.text);
                 }
             },
             .mouse_event_any => {
                 if (enabled) {
-                    self.terminal.flags.mouse_event = .any;
+                    self.terminal.setMouseEvent(.any);
                     try self.setMouseShape(.default);
                 } else {
-                    self.terminal.flags.mouse_event = .none;
+                    self.terminal.setMouseEvent(.none);
                     try self.setMouseShape(.text);
                 }
             },

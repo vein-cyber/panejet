@@ -108,6 +108,18 @@ extension Ghostty {
                         ChildExitedMessageBar(msg: msg)
                             .font(.system(size: min(surfaceView.cellSize.height * 0.8, 30)))
                     }
+
+                    if surfaceView.fileDropInputPaused {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("File drop stopped. Any buffered input was discarded. Review the command line before resuming.")
+                                .fixedSize(horizontal: false, vertical: true)
+                            Button("Resume Terminal Input") { surfaceView.resumeFileDropInput() }
+                        }
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(.regularMaterial)
+                        .accessibilityIdentifier("fileDropInputPaused")
+                    }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
 

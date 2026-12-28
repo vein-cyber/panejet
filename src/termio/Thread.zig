@@ -329,7 +329,7 @@ fn drainMailbox(
             .inspector => |v| self.flags.has_inspector = v,
             .resize => |v| self.handleResize(cb, v),
             .size_report => |v| try io.sizeReport(data, v),
-            .clear_screen => |v| try io.clearScreen(data, v.history),
+            .clear_screen => |v| try io.clearScreen(data, v.history, v.repaint_prompt),
             .scroll_viewport => |v| io.scrollViewport(v),
             .selection_scroll => |v| {
                 if (v) {

@@ -422,9 +422,8 @@ fn mouseTable(
         }
     }
 
-    const any_click = for (surface_mouse.click_state) |state| {
-        if (state == .press) break true;
-    } else false;
+    var buttons = surface_mouse.reported_buttons;
+    if (surface_mouse.local_left_down) buttons.insert(.left);
 
     click: {
         cimgui.c.ImGui_TableNextRow();
@@ -434,14 +433,13 @@ fn mouseTable(
         }
         {
             _ = cimgui.c.ImGui_TableSetColumnIndex(1);
-            if (!any_click) {
+            if (buttons.count() == 0) {
                 cimgui.c.ImGui_Text("none");
                 break :click;
             }
 
-            for (surface_mouse.click_state, 0..) |state, i| {
-                if (state != .press) continue;
-                const button: input.MouseButton = @fromBackingInt(@intCast(i));
+            var pressed = buttons.iterator();
+            while (pressed.next()) |button| {
                 cimgui.c.ImGui_SameLine();
                 cimgui.c.ImGui_Text("%s", @as([*]const u8, @ptrCast(switch (button) {
                     .unknown => "?",

@@ -54,6 +54,11 @@ final class ScriptKeyEventCommand: NSScriptCommand {
             return nil
         }
 
+        guard surfaceView.externalInputPermit != nil else {
+            scriptErrorNumber = errAEEventFailed
+            scriptErrorString = "Terminal input is paused for a file drop."
+            return nil
+        }
         surface.sendKeyEvent(keyEvent)
 
         return nil

@@ -64,7 +64,9 @@ final class ScriptMouseButtonCommand: NSScriptCommand {
             button: button.ghosttyButton,
             mods: mods
         )
-        surface.sendMouseButton(mouseEvent)
+        surface.withUserInput(allowed: surfaceView.externalInputPermit != nil) {
+            surface.sendMouseButton(mouseEvent)
+        }
 
         return nil
     }

@@ -1,3 +1,5 @@
+import AppKit
+import CoreGraphics
 import XCTest
 
 final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
@@ -13,6 +15,12 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         let disconnect: String
         let strictConfig: String
         let strictKnownHosts: String
+        let rejectCommits: String
+        let finder: String
+        let localFiles: String
+        let remoteFiles: String
+        let delayLstat: String
+        let lstatTiming: String
     }
 
     @MainActor
@@ -354,6 +362,234 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         XCTAssertFalse(app.windows.firstMatch.buttons["sshReconnect"].firstMatch.exists)
     }
 
+    @MainActor
+    func testNewFileAndDeleteConfirmationStayInFileList() throws {
+        let fixture = try loadFixture()
+        let app = try launch(fixture, style: "tabs", position: "top", transferFixture: true)
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        let pane = window.groups["Terminal pane"].firstMatch
+        XCTAssertTrue(pane.waitForExistence(timeout: 8))
+        let basename = "created-" + UUID().uuidString.prefix(8) + ".txt"
+        for ssh in [false, true] {
+            pane.click()
+            if ssh {
+                pane.typeText("pj-transfer-ssh\r")
+                XCTAssertTrue(window.staticTexts["sshActiveHost"].firstMatch.waitForExistence(timeout: 8))
+                pane.typeText(#"cd "$PJ_REMOTE_FILES""# + "\r")
+            }
+            let directory = ssh ? fixture.remoteFiles : fixture.localFiles
+            assertPath(directory, app: app)
+            let row = fileRow("conflict.bin", in: window)
+            XCTAssertTrue(row.waitForExistence(timeout: 5))
+            row.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5)).click()
+            app.typeKey("n", modifierFlags: [.command, .option])
+            let name = window.textFields["fileBrowserName"].firstMatch
+            XCTAssertTrue(name.waitForExistence(timeout: 5))
+            name.click()
+            name.typeText(basename)
+            window.buttons["Save"].firstMatch.click()
+            let created = fileRow(basename, in: window)
+            XCTAssertTrue(created.waitForExistence(timeout: 5))
+            let url = URL(fileURLWithPath: directory).appendingPathComponent(basename)
+            XCTAssertEqual(try Data(contentsOf: url), Data())
+            created.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5)).click()
+            app.typeKey(.delete, modifierFlags: .command)
+            let cancel = window.buttons["Cancel"].firstMatch
+            XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+            capture(window, name: ssh ? "remote-delete-confirmation" : "local-delete-confirmation")
+            let destructiveAction = ssh ? "Delete item" : "Move to Trash"
+            XCTAssertTrue(window.buttons[destructiveAction].firstMatch.exists)
+            cancel.click()
+            XCTAssertTrue(FileManager.default.fileExists(atPath: url.path))
+        }
+    }
+
+    @MainActor
+    func testFinderCopiesBothWaysWithLocalAndSSHFiles() throws {
+        guard ProcessInfo.processInfo.environment["PANEJET_FINDER_TESTS"] == "1" else {
+            throw XCTSkip("Enable Finder tests in a dedicated graphical login.")
+        }
+        guard CGPreflightPostEventAccess() else {
+            throw XCTSkip("The test runner lacks permission to deliver a drag across applications.")
+        }
+        let fixture = try loadFixture()
+        let finderFolder = URL(fileURLWithPath: fixture.finder, isDirectory: true)
+        let payload = Data((0..<(256 * 469)).map { UInt8(truncatingIfNeeded: $0) })
+        let app = try launch(fixture, style: "tabs", position: "top", width: 86, transferFixture: true, finderLayout: true)
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        let pane = window.groups["Terminal pane"].firstMatch
+        XCTAssertTrue(pane.waitForExistence(timeout: 8))
+        let finder = XCUIApplication(bundleIdentifier: "com.apple.finder")
+        XCTAssertTrue(NSWorkspace.shared.open(finderFolder))
+        let finderWindow = finder.windows[finderFolder.lastPathComponent].firstMatch
+        XCTAssertTrue(finderWindow.waitForExistence(timeout: 8))
+        defer {
+            let close = finderWindow.buttons.matching(NSPredicate(format: "label IN %@", ["Close", "关闭"])).firstMatch
+            if close.exists { close.click() }
+        }
+        finder.typeKey("2", modifierFlags: .command)
+        let finderList = finderWindow.outlines.matching(NSPredicate(format: "label IN %@", ["List View", "列表视图"])).firstMatch
+        XCTAssertTrue(finderList.waitForExistence(timeout: 5))
+        let sidebar = window.descendants(matching: .any)["fileBrowserList"].firstMatch
+        XCTAssertTrue(sidebar.waitForExistence(timeout: 5))
+        let paneDrop = sidebar.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.65))
+        let listFrame = finderList.frame
+        let origin = finderWindow.frame.origin
+        let dropX = listFrame.minX + 20
+        let dropY = listFrame.maxY - 30
+        let finderDrop = finderWindow.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: dropX - origin.x, dy: dropY - origin.y))
+        XCTAssertFalse(finderWindow.frame.contains(paneDrop.screenPoint), "Finder overlaps the PaneJet drop point.")
+        XCTAssertFalse(window.frame.contains(finderDrop.screenPoint),
+            "PaneJet \(window.frame) overlaps the Finder content at \(finderDrop.screenPoint).")
+
+        for ssh in [false, true] {
+            let directory = URL(fileURLWithPath: ssh ? fixture.remoteFiles : fixture.localFiles)
+            let incoming = (ssh ? "remote" : "local") + "-in.bin"
+            let outgoing = (ssh ? "remote" : "local") + "-out.bin"
+            let source = directory.appendingPathComponent(outgoing)
+            app.activate()
+            pane.click()
+            if ssh {
+                pane.typeText("pj-transfer-ssh\r")
+                XCTAssertTrue(window.staticTexts["sshActiveHost"].firstMatch.waitForExistence(timeout: 8))
+                pane.typeText(#"cd "$PJ_REMOTE_FILES""# + "\r")
+            }
+            assertPath(directory.path, app: app)
+            window.buttons["Refresh files"].firstMatch.click()
+            let paneRow = fileRow(outgoing, in: window)
+            XCTAssertTrue(paneRow.waitForExistence(timeout: 5))
+            let finderRow = finderFile(incoming, in: finderWindow)
+            XCTAssertTrue(finderRow.waitForExistence(timeout: 8))
+            app.activate()
+            try dragAcrossApps(from: paneRow.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5)), to: finderDrop)
+            assertBytes(payload, at: finderFolder.appendingPathComponent(outgoing))
+
+            // Immediately drag the same row again without resetting the window.
+            app.activate()
+            let rowPoint = paneRow.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5))
+            rowPoint.click() // The file list owns keyboard focus before the drop.
+            let terminal = pane.textViews.firstMatch
+            let terminalDrop = terminal.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.65))
+            if ssh {
+                let request = try JSONSerialization.data(withJSONObject: ["path": source.path, "seconds": 0.8])
+                try request.write(to: URL(fileURLWithPath: fixture.delayLstat), options: .atomic)
+            }
+            var markerTime: TimeInterval?
+            try dragAcrossApps(from: rowPoint, to: terminalDrop) { events in
+                markerTime = Date().timeIntervalSince1970
+                for keyDown in [true, false] {
+                    let key = try XCTUnwrap(CGEvent(keyboardEventSource: events, virtualKey: 7, keyDown: keyDown))
+                    key.post(tap: .cghidEventTap)
+                }
+            }
+            let pathWithInput = outgoing + "x"
+            let inserted = NSPredicate { _, _ in
+                let screen = (terminal.value as? String ?? "").replacingOccurrences(of: "\n", with: "")
+                return screen.components(separatedBy: outgoing).count == 2 && screen.contains(pathWithInput)
+            }
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: inserted, object: nil)], timeout: 5),
+                           .completed, "The drop should insert one path and leave terminal input focused.")
+            if ssh {
+                let records = try String(contentsOfFile: fixture.lstatTiming, encoding: .utf8).split(separator: "\n")
+                let finished = try XCTUnwrap(try records.reversed().lazy.compactMap { line -> TimeInterval? in
+                    let record = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+                    guard record?["event"] as? String == "finished" else { return nil }
+                    return record?["time"] as? TimeInterval
+                }.first)
+                XCTAssertLessThan(try XCTUnwrap(markerTime), finished)
+            }
+            app.typeKey("u", modifierFlags: .control)
+
+            finder.activate()
+            try dragAcrossApps(from: finderRow.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)), to: paneDrop)
+            assertBytes(payload, at: directory.appendingPathComponent(incoming))
+            assertBytes(payload, at: source)
+            assertBytes(payload, at: finderFolder.appendingPathComponent(incoming))
+            capture(finderList, name: ssh ? "finder-ssh-download" : "finder-local-copy")
+            capture(window, name: ssh ? "remote-file-transfer" : "local-file-transfer")
+
+            // An existing destination remains intact after another Finder drop.
+            let conflict = finderFile("conflict.bin", in: finderWindow)
+            XCTAssertTrue(conflict.waitForExistence(timeout: 5))
+            finder.activate()
+            try dragAcrossApps(from: conflict.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)), to: paneDrop)
+            let failure = window.buttons["OK"].firstMatch
+            XCTAssertTrue(failure.waitForExistence(timeout: 5))
+            XCTAssertEqual(try Data(contentsOf: directory.appendingPathComponent("conflict.bin")), Data("incumbent".utf8))
+            failure.click()
+
+            if ssh {
+                app.activate()
+                pane.click()
+                pane.typeText(#"cd "$PJ_REJECT_COMMITS""# + "\r")
+                assertPath(fixture.rejectCommits, app: app)
+                finder.activate()
+                try dragAcrossApps(from: finderRow.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)), to: paneDrop)
+                XCTAssertTrue(failure.waitForExistence(timeout: 5))
+                XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.rejectCommits), [])
+                failure.click()
+            }
+        }
+    }
+
+    @MainActor
+    private func fileRow(_ name: String, in window: XCUIElement) -> XCUIElement {
+        window.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", name)).firstMatch
+    }
+
+    @MainActor
+    private func finderFile(_ name: String, in window: XCUIElement) -> XCUIElement {
+        let names = [name, (name as NSString).deletingPathExtension]
+        return window.descendants(matching: .any)
+            .matching(NSPredicate(format: "label IN %@ OR value IN %@", names, names)).firstMatch
+    }
+
+    /// Deliver a continuous mouse gesture to WindowServer. The ordinary
+    /// element gesture targets one app's automation session.
+    @MainActor
+    private func dragAcrossApps(
+        from source: XCUICoordinate, to target: XCUICoordinate, afterRelease: (CGEventSource) throws -> Void = { _ in }
+    ) throws {
+        let start = source.screenPoint
+        let finish = target.screenPoint
+        let events = try XCTUnwrap(CGEventSource(stateID: .hidSystemState))
+        var previous = start
+        func post(_ type: CGEventType, at point: CGPoint) throws {
+            let event = try XCTUnwrap(CGEvent(mouseEventSource: events, mouseType: type, mouseCursorPosition: point, mouseButton: .left))
+            event.setIntegerValueField(.mouseEventClickState, value: 1)
+            event.setIntegerValueField(.mouseEventDeltaX, value: Int64((point.x - previous.x).rounded()))
+            event.setIntegerValueField(.mouseEventDeltaY, value: Int64((point.y - previous.y).rounded()))
+            event.post(tap: .cghidEventTap)
+            previous = point
+        }
+        try post(.mouseMoved, at: start)
+        Thread.sleep(forTimeInterval: 0.15)
+        try post(.leftMouseDown, at: start)
+        var released = false
+        defer { if !released { try? post(.leftMouseUp, at: finish) } }
+        Thread.sleep(forTimeInterval: 0.15)
+        for step in 1...42 {
+            let t = CGFloat(step) / 42
+            try post(.leftMouseDragged, at: CGPoint(
+                x: start.x + (finish.x - start.x) * t,
+                y: start.y + (finish.y - start.y) * t))
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+        Thread.sleep(forTimeInterval: 0.55)
+        try post(.leftMouseUp, at: finish)
+        released = true
+        try afterRelease(events)
+    }
+
+    private func assertBytes(_ data: Data, at url: URL, file: StaticString = #filePath, line: UInt = #line) {
+        let predicate = NSPredicate { _, _ in (try? Data(contentsOf: url)) == data }
+        let result = XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: predicate, object: nil)], timeout: 10)
+        XCTAssertEqual(result, .completed, url.lastPathComponent, file: file, line: line)
+    }
+
     private func loadFixture() throws -> Fixture {
         guard let path = ProcessInfo.processInfo.environment["PANEJET_SSH_FIXTURE"] else {
             throw XCTSkip("A loopback SSH fixture must be running.")
@@ -364,20 +600,21 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
     @MainActor
     private func launch(
         _ fixture: Fixture, style: String, position: String, language: String = "en",
-        lightTheme: Bool = false, certificateProfile: Bool = false, width: Int = 130
+        lightTheme: Bool = false, certificateProfile: Bool = false, width: Int = 130, transferFixture: Bool = false, finderLayout: Bool = false
     ) throws -> XCUIApplication {
         try updateConfig("""
         command = /bin/zsh
         shell-integration = zsh
         macos-titlebar-style = \(style)
-        working-directory = \(fixture.home)
+        working-directory = \(transferFixture ? fixture.localFiles : fixture.home)
         window-width = \(width)
         window-height = 29
         window-save-state = never
         confirm-close-surface = false
         keybind = super+d=new_split:right
         keybind = super+shift+d=new_split:down
-        """ + (lightTheme ? "\ntheme = GitHub Light Default\n" : ""))
+        """ + (lightTheme ? "\ntheme = GitHub Light Default\n" : "") +
+            (finderLayout ? "\nwindow-position-x = 520\nwindow-position-y = 150\n" : ""))
         let suite = "PaneJet.SSH.UITests." + UUID().uuidString
         let app = try ghosttyApplication(defaultsSuite: suite)
         if certificateProfile {

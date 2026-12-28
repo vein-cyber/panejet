@@ -55,6 +55,7 @@ pub const Message = union(enum) {
 
     /// Clear the screen.
     clear_screen: struct {
+        repaint_prompt: bool,
         /// Include clearing the history
         history: bool,
     },

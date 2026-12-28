@@ -1,7 +1,7 @@
 extension Ghostty {
     enum Shell {
         // Characters to escape in the shell.
-        private static let escapeCharacters = "\\ ()[]{}<>\"'`!#$&;|*?\t"
+        private static let escapeCharacters = "\\ ()[]{}<>\"'`!#$&;|*?^~\t"
 
         /// Escape shell-sensitive characters in a string by prefixing each with a
         /// backslash. Suitable for inserting paths/URLs into a live terminal buffer.

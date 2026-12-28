@@ -58,7 +58,9 @@ final class ScriptMousePosCommand: NSScriptCommand {
             y: y,
             mods: mods
         )
-        surface.sendMousePos(mousePosEvent)
+        surface.withUserInput(allowed: surfaceView.externalInputPermit != nil) {
+            surface.sendMousePos(mousePosEvent)
+        }
 
         return nil
     }

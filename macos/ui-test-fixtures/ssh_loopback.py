@@ -6,19 +6,27 @@ The service uses an ephemeral keypair and synthetic home directory.
 """
 
 import base64
+import errno
 import json
 import os
 import pathlib
 import pty
 import select
 import shlex
+import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
 import time
 import paramiko
 
+def stop_fixture(_signal, _frame):
+    raise SystemExit(0)
+
+
+signal.signal(signal.SIGTERM, stop_fixture)
 fixture_dir = tempfile.TemporaryDirectory(prefix="panejet-ssh-", dir="/private/tmp")
 root = pathlib.Path(fixture_dir.name)
 home = root / "synthetic-home"
@@ -28,9 +36,23 @@ work.mkdir()
 (work / "remote-only.txt").write_text("Synthetic SSH integration test.\n")
 start = home / "start"
 start.mkdir()
+rejected = home / "reject-commits"
+rejected.mkdir()
+finder = root / "Finder transfer fixture"
+local_files = root / "local-files"
+remote_files = home / "remote-files"
+for directory in [finder, local_files, remote_files]:
+    directory.mkdir()
+fixture_bytes = bytes(range(256)) * 469
+for mode, directory in [("local", local_files), ("remote", remote_files)]:
+    (directory / (mode + "-out.bin")).write_bytes(fixture_bytes)
+    (finder / (mode + "-in.bin")).write_bytes(fixture_bytes)
+    (directory / "conflict.bin").write_bytes(b"incumbent")
+(finder / "conflict.bin").write_bytes(fixture_bytes)
 remote_starts = root / "remote-starts"
 local_starts = root / "local-starts"
 (home / ".zshrc").write_text(f"""PROMPT='fixture%# '
+alias pj-transfer-ssh={shlex.quote("ssh -F " + shlex.quote(str(root / "config")) + " fixture-stage")}
 if [[ ${{PANEJET_FIXTURE_REMOTE-}} == 1 ]]; then
     print -r -- "$PWD" >> {shlex.quote(str(remote_starts))}
 elif [[ ${{PANEJET_FIXTURE_LOCAL-}} == 1 ]]; then
@@ -66,6 +88,30 @@ def watch_disconnects():
 
 threading.Thread(target=watch_disconnects, daemon=True).start()
 
+delayed_lstat = root / "delay-lstat.json"
+lstat_timing = root / "lstat-timing.jsonl"
+lstat_lock = threading.Lock()
+
+
+def delay_fixture_lstat(path):
+    with lstat_lock:
+        try:
+            request = json.loads(delayed_lstat.read_text())
+        except (FileNotFoundError, ValueError):
+            return
+        if request.get("path") != path:
+            return
+        delayed_lstat.unlink()
+    with lstat_timing.open("a", buffering=1) as timing:
+        timing.write(json.dumps({"event": "started", "time": time.time(), "path": path}) + "\n")
+        time.sleep(min(5, max(0, float(request.get("seconds", 0)))))
+        timing.write(json.dumps({"event": "finished", "time": time.time(), "path": path}) + "\n")
+
+
+class RegularHandle(paramiko.SFTPHandle):
+    def stat(self):
+        return paramiko.SFTPAttributes.from_stat(os.fstat(self.readfile.fileno()))
+
 
 class SFTP(paramiko.SFTPServerInterface):
     def canonicalize(self, path):
@@ -77,11 +123,19 @@ class SFTP(paramiko.SFTPServerInterface):
             raise PermissionError(path)
         return result
 
+    def entry(self, path):
+        raw = home / path
+        if raw == home:
+            return home
+        if raw.name in ("", ".", ".."):
+            raise PermissionError(path)
+        return self.resolve(raw.parent) / raw.name
+
     def list_folder(self, path):
         try:
             output = []
             for item in self.resolve(path).iterdir():
-                attrs = paramiko.SFTPAttributes.from_stat(item.stat())
+                attrs = paramiko.SFTPAttributes.from_stat(item.lstat())
                 attrs.filename = item.name
                 output.append(attrs)
             return output
@@ -94,7 +148,49 @@ class SFTP(paramiko.SFTPServerInterface):
         except OSError as error:
             return paramiko.SFTPServer.convert_errno(error.errno or 13)
 
-    lstat = stat
+    def lstat(self, path):
+        try:
+            delay_fixture_lstat(path)
+            return paramiko.SFTPAttributes.from_stat(self.entry(path).lstat())
+        except OSError as error:
+            return paramiko.SFTPServer.convert_errno(error.errno or 13)
+
+    def open(self, path, flags, attr):
+        try:
+            fd = os.open(self.entry(path), flags | os.O_NOFOLLOW | os.O_NONBLOCK, attr.st_mode or 0o600)
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    raise OSError(errno.EINVAL, "Regular fixture files only")
+                mode = {os.O_RDONLY: "rb", os.O_WRONLY: "wb", os.O_RDWR: "r+b"}[flags & os.O_ACCMODE]
+                stream = os.fdopen(fd, mode)
+            except BaseException:
+                os.close(fd)
+                raise
+            handle = RegularHandle(flags)
+            handle.readfile = stream
+            handle.writefile = stream
+            return handle
+        except OSError as error:
+            return paramiko.SFTPServer.convert_errno(error.errno or 13)
+
+    def rename(self, oldpath, newpath):
+        try:
+            old, new = self.entry(oldpath), self.entry(newpath)
+            if new.parent == rejected:
+                return paramiko.SFTP_PERMISSION_DENIED
+            # Model the no-replace contract of a v3 RENAME for regular files.
+            os.link(old, new, follow_symlinks=False)
+            old.unlink()
+            return paramiko.SFTP_OK
+        except OSError as error:
+            return paramiko.SFTPServer.convert_errno(error.errno or 13)
+
+    def remove(self, path):
+        try:
+            self.entry(path).unlink()
+            return paramiko.SFTP_OK
+        except OSError as error:
+            return paramiko.SFTPServer.convert_errno(error.errno or 13)
 
 def terminal(channel, command):
     remote = ["-c", command.decode()] if command is not None else ["-l"]
@@ -104,6 +200,7 @@ def terminal(channel, command):
         os.execve("/bin/zsh", ["zsh"] + remote, {
             "SHELL": "/bin/zsh", "HOME": str(home), "ZDOTDIR": str(home),
             "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "TERM": "xterm-256color", "USER": "fixture", "PANEJET_FIXTURE_REMOTE": "1",
+            "PJ_REMOTE_FILES": str(remote_files), "PJ_REJECT_COMMITS": str(rejected),
         })
     try:
         while not channel.closed:
@@ -204,10 +301,12 @@ Host fixture-password
         "StrictHostKeyChecking yes", "StrictHostKeyChecking accept-new",
     ))
     (root / "fixture.json").write_text(json.dumps({
-        "config": str(config), "work": str(work), "start": str(start), "home": str(home),
+        "config": str(config), "work": str(work), "start": str(start), "home": str(home), "rejectCommits": str(rejected),
+        "finder": str(finder), "localFiles": str(local_files), "remoteFiles": str(remote_files),
         "remoteStarts": str(remote_starts), "localStarts": str(local_starts),
         "identity": str(cert_key), "certificate": str(selected_certificate), "disconnect": str(disconnect),
         "strictConfig": str(strict_config), "strictKnownHosts": str(strict_known),
+        "delayLstat": str(delayed_lstat), "lstatTiming": str(lstat_timing),
     }))
     print(root / "fixture.json", flush=True)
     while True:

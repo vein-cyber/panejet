@@ -89,8 +89,10 @@ final class ScriptTerminal: NSObject {
     /// Used by command handling (`perform action ... on <terminal>`).
     func perform(action: String) -> Bool {
         guard NSApp.isAppleScriptEnabled else { return false }
-        guard let surfaceModel = surfaceView?.surfaceModel else { return false }
-        return surfaceModel.perform(action: action)
+        guard let view = surfaceView, let surface = view.surfaceModel else { return false }
+        return surface.withUserInput(allowed: view.externalInputPermit != nil) {
+            surface.perform(action: action)
+        }
     }
 
     /// Handler for `split <terminal> direction <dir>`.

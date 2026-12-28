@@ -11,6 +11,36 @@
         }
       }
     },
+    "An item with that name already exists.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已有同名项目。"
+          }
+        }
+      }
+    },
+    "Choose or drag a single file.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请选择或拖入一个文件。"
+          }
+        }
+      }
+    },
+    "New file": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新建文件"
+          }
+        }
+      }
+    },
     "No Recent Connections": {
       "localizations": {
         "zh-Hans": {
@@ -27,6 +57,86 @@
           "stringUnit": {
             "state": "translated",
             "value": "没有收藏的连接"
+          }
+        }
+      }
+    },
+    "Only regular files can be copied. Folders, links and special files are unsupported.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "只能复制普通文件，不支持文件夹、链接或特殊文件。"
+          }
+        }
+      }
+    },
+    "The file operation could not start while the file browser was busy.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件栏正在处理其他操作，请稍后重试。"
+          }
+        }
+      }
+    },
+    "The original folder or connection changed. Start the operation again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原文件夹或连接已变更。请重新发起操作。"
+          }
+        }
+      }
+    },
+    "Could not confirm whether the upload finished. Check the original folder for the destination file and any hidden upload temporary file.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法确认上传是否完成。请在原文件夹中检查目标文件和隐藏的上传临时文件。"
+          }
+        }
+      }
+    },
+    "The item could not be restored to its original name. Check the original folder for:": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法恢复原文件名。请在原文件夹中检查以下路径："
+          }
+        }
+      }
+    },
+    "File drop stopped. Any buffered input was discarded. Review the command line before resuming.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件拖放已停止。等待期间的输入已丢弃。恢复输入前请先检查命令行。"
+          }
+        }
+      }
+    },
+    "Terminal input is paused for a file drop.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "文件拖放期间已暂停终端输入。"
+          }
+        }
+      }
+    },
+    "Resume Terminal Input": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "恢复终端输入"
           }
         }
       }

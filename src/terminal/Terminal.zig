@@ -83,6 +83,10 @@ previous_char: ?u21 = null,
 /// The modes that this terminal currently has active.
 modes: modespkg.ModeState = .{},
 
+/// Identify a tracking session even if its mode is disabled and re-enabled
+/// between pointer events.
+mouse_event_generation: u64 = 0,
+
 /// Terminal-level cursor state.
 cursor: Cursor = .{},
 
@@ -345,6 +349,12 @@ pub const Options = struct {
 /// happens before anything is allocated. If the size comes from an
 /// untrusted source, you can rely on this check instead of validating
 /// it yourself.
+pub fn setMouseEvent(self: *Terminal, event: mouse.Event) void {
+    if (self.flags.mouse_event == event) return;
+    self.flags.mouse_event = event;
+    self.mouse_event_generation +%= 1;
+}
+
 pub fn init(
     io_impl: std.Io,
     alloc: Allocator,
@@ -5969,6 +5979,7 @@ pub fn fullReset(self: *Terminal) void {
     self.screens.active.reset();
 
     // Reset our basic state
+    self.setMouseEvent(.none);
     self.flags = .{
         // Visibility belongs to the view rather than terminal state, so a
         // terminal reset must not make a hidden view potentially visible.
@@ -20144,6 +20155,19 @@ test "Terminal: eraseDisplay complete at input prompt copied from alt screen scr
     t.eraseDisplay(.complete, false);
 
     try testing.expect(t.screens.active.pages.total_rows > t.screens.active.pages.rows);
+}
+
+test "Terminal: mouse event generation records a disable and re-enable" {
+    const alloc = testing.allocator;
+    var t = try init(testing.io, alloc, .{ .cols = 2, .rows = 1 });
+    defer t.deinit(alloc);
+    t.setMouseEvent(.button);
+    const generation = t.mouse_event_generation;
+    t.setMouseEvent(.button);
+    try testing.expectEqual(generation, t.mouse_event_generation);
+    t.setMouseEvent(.none);
+    t.setMouseEvent(.button);
+    try testing.expectEqual(generation + 2, t.mouse_event_generation);
 }
 
 test "Terminal: resize grows rows while viewport is scrolled up" {

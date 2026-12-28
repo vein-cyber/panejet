@@ -64,7 +64,9 @@ final class ScriptMouseScrollCommand: NSScriptCommand {
             y: y,
             mods: .init(precision: precision, momentum: momentum)
         )
-        surface.sendMouseScroll(scrollEvent)
+        surface.withUserInput(allowed: surfaceView.externalInputPermit != nil) {
+            surface.sendMouseScroll(scrollEvent)
+        }
 
         return nil
     }
