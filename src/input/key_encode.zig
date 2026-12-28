@@ -344,6 +344,21 @@ fn kitty(
     return try seq.encode(writer);
 }
 
+fn win32TextOnly(event: key.KeyEvent) bool {
+    return event.action != .release and event.utf8.len > 0 and !win32_input.isKeyText(event);
+}
+
+fn win32Record(event: key.KeyEvent, opts: Options) ?win32_input.Record {
+    return win32_input.Record.fromEvent(event, opts.macos_option_as_alt);
+}
+
+/// Whether this event emits a Win32 key-down record rather than plain text.
+pub fn win32KeyDown(event: key.KeyEvent, opts: Options) bool {
+    return opts.win32_input and event.action != .release and !event.composing and
+        !win32TextOnly(event) and
+        win32Record(event, opts) != null;
+}
+
 /// Perform win32-input-mode encoding of the key event. Each press, repeat
 /// and release becomes one key record, `CSI Vk ; Sc ; Uc ; Kd ; Cs ; Rc _`.
 /// Releases are encoded too because the console host doesn't create
@@ -357,19 +372,13 @@ fn win32(
     if (event.composing) return;
 
     // Composed text and function keys send text directly, no key event.
-    if (event.action != .release and
-        event.utf8.len > 0 and
-        !win32_input.isKeyText(event))
-    {
+    if (win32TextOnly(event)) {
         return try writer.writeAll(event.utf8);
     }
 
     // A key with no virtual key code, such as an unidentified key, has no
     // record. Any text it typed is written as plain text.
-    const rec = win32_input.Record.fromEvent(
-        event,
-        opts.macos_option_as_alt,
-    ) orelse {
+    const rec = win32Record(event, opts) orelse {
         if (event.action != .release) try writer.writeAll(event.utf8);
         return;
     };
