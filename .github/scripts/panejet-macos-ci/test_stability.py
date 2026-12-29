@@ -199,6 +199,37 @@ class AttemptTest(WorkspaceTest):
     def record(self, attempt):
         return json.loads((self.history / f"attempt-{attempt}" / "attempt.json").read_text())
 
+    def test_resumed_new_attempt_cannot_prepare_after_deadline(self):
+        guest = self.inject()
+
+        def interrupt():
+            raise KeyboardInterrupt
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.build(verify=interrupt, deadline=1010)
+        self.assertEqual(self.record(1)["phase"], "new")
+        self.clock.now = 1011
+        with patch.object(vm.Attempt, "prepare", autospec=True) as prepare:
+            with self.assertRaisesRegex(vm.VerificationError, "deadline expired"):
+                self.build(deadline=1010)
+            prepare.assert_not_called()
+        self.assertFalse(guest.launches)
+        self.assertEqual(guest.transfers, 0)
+
+    def test_deadline_crossed_while_freezing_source_prevents_clone(self):
+        guest = self.inject()
+
+        def slow_freeze(job, *args):
+            self.clock.now = 1011
+            return freeze_source(job)
+
+        with patch.object(vm, "freeze_source", slow_freeze):
+            with self.assertRaisesRegex(vm.VerificationError, "deadline expired"):
+                self.build(deadline=1010)
+        self.assertEqual(self.record(1)["phase"], "finished")
+        self.assertFalse(guest.guests)
+        self.assertFalse((self.history / "attempt-1" / "clone").exists())
+
     def test_before_transfer_retries_after_verified_cleanup(self):
         guest = self.inject("before-transfer")
         self.assertEqual(self.build(), {"passedTests": 4, "attempts": 2})
@@ -396,7 +427,11 @@ class DispatchTest(WorkspaceTest):
         super().setUp()
         root = Path(self.enter_context(tempfile.TemporaryDirectory()))
         (root / "ci-logs").mkdir()
-        self.config = SimpleNamespace(app=123, directory=root, template="template")
+        key = root / "key"
+        key.touch(mode=0o600)
+        self.config = SimpleNamespace(app=123, directory=root, template="template", key=key,
+                                      installation=12, rebuild=None, verify_drained=None,
+                                      cancel_legacy=None)
         self.github = CheckAPI(self.config.app)
         self.enter_context(patch.object(dispatch, "api", self.github.api))
         self.enter_context(patch.object(dispatch, "app_token", return_value="credential"))
@@ -404,6 +439,11 @@ class DispatchTest(WorkspaceTest):
         self.build = self.enter_context(patch.object(dispatch, "build", return_value={
             "passedTests": 4, "attempts": 1,
         }))
+        self.registered = []
+        self.enter_context(patch.object(vm, "output", side_effect=lambda *args:
+                                       json.dumps(self.registered).encode()))
+        self.enter_context(patch.object(dispatch, "open_prs", side_effect=lambda token:
+                                       [self.github.api(f"{dispatch.REPO}/pulls/7", token)]))
         self.enter_context(contextlib.redirect_stdout(io.StringIO()))
 
     def process(self, rebuild=None):
@@ -493,6 +533,105 @@ class DispatchTest(WorkspaceTest):
         self.process((SHA, old["id"]))
         self.assertEqual(self.github.runs[-1]["conclusion"], "success")
         self.build.assert_called_once()
+
+    def test_unresolved_old_guest_blocks_every_new_binding_and_manual_entry(self):
+        self.build.side_effect = dispatch.Unresolved("Cannot read original guest.")
+        with self.assertRaises(dispatch.Unresolved):
+            self.process()
+        attempt = self.history()[0].parent / "attempt-1"
+        attempt.mkdir()
+        vm.save(attempt / "attempt.json", {"nonce": "9" * 32, "vm": "old-uuid", "phase": "launched"})
+        self.registered.append({"name": "renamed-guest", "uuid": "old-uuid", "status": "running"})
+        old_binding = dispatch.binding_for(6, HEAD, BASE, SHA)
+        failed = self.github.add(external_id=old_binding)
+        with patch.object(dispatch, "require_current", return_value="credential"):
+            changed = {"mergeable": True, "merge_commit_sha": "e" * 40}
+            with patch.object(dispatch, "current_pr", return_value=changed):
+                for number in (7, 6):
+                    with self.assertRaisesRegex(dispatch.VerificationError, "old-uuid"):
+                        dispatch.process(self.config, number, "d" * 40, BASE)
+            with self.assertRaisesRegex(dispatch.VerificationError, "old-uuid"):
+                dispatch.process(self.config, 7, "d" * 40, BASE, (SHA, 100))
+            with self.assertRaisesRegex(dispatch.VerificationError, "old-uuid"):
+                dispatch.process(self.config, 6, HEAD, BASE, (SHA, failed["id"]))
+        self.build.assert_called_once()
+        self.assertEqual(len(self.github.runs), 2)
+
+    def test_unconfirmed_clone_issuance_blocks_until_retirement_is_attested(self):
+        root = self.config.directory
+        attempt = root / "diagnostic-interrupted" / "attempt-1"
+        attempt.mkdir(parents=True)
+        state = attempt / "attempt.json"
+        vm.save(state, {"nonce": "a" * 32, "phase": "cloning"})
+        with self.assertRaisesRegex(dispatch.VerificationError, "Clone creation is unconfirmed"):
+            self.process()
+        self.config.confirm_retirement = "a" * 32
+        self.registered.append({"name": "PaneJet-PJ" + "A" * 32, "uuid": "orphan-uuid"})
+        with self.assertRaisesRegex(dispatch.VerificationError, "still registered"):
+            dispatch.reconcile(self.config)
+        self.registered.clear()
+        dispatch.reconcile(self.config)
+        self.assertIn("retirement_confirmed_at", json.loads(state.read_text()))
+        self.process()
+        self.build.assert_called_once()
+
+    def test_historical_orphan_cancellation_recovers_lost_receipt(self):
+        retired = self.github.add(status="in_progress", conclusion=None, output={"summary": None})
+        with patch.object(dispatch, "open_prs", return_value=[]):
+            self.config.verify_drained = [retired["id"]]
+            with self.assertRaisesRegex(dispatch.VerificationError, "outstanding"):
+                dispatch.reconcile(self.config)
+            self.config.verify_drained = None
+            self.config.cancel_legacy = retired["id"]
+            self.github.fail_patch = True
+            with self.assertRaises(TimeoutError):
+                dispatch.reconcile(self.config)
+            self.github.fail_patch = False
+            dispatch.reconcile(self.config)
+            audit = self.config.directory / "ci-logs" / f"handoff-check-{retired['id']}.json"
+            self.assertIn("confirmed_at", json.loads(audit.read_text()))
+            self.assertEqual(self.github.patches, [retired["id"]])
+            self.config.cancel_legacy = None
+            self.config.verify_drained = [retired["id"]]
+            dispatch.reconcile(self.config)
+
+    def test_upgrade_and_rollback_gate_require_terminal_checks(self):
+        root = self.config.directory.resolve()
+        legacy, stable, link = (root / name for name in ("legacy", "stable", "current"))
+        for release in (legacy, stable):
+            release.mkdir()
+            for script in ("dispatch.py", "vm.py", "guest.sh"):
+                (release / script).touch()
+        link.symlink_to(legacy)
+        old = self.github.add(status="in_progress", conclusion=None, output={"summary": None})
+        self.config.verify_drained = []
+        self.config.switch_release = (link, legacy, stable)
+        with self.assertRaisesRegex(dispatch.VerificationError, str(old["id"])):
+            dispatch.reconcile(self.config)
+        self.assertEqual(link.resolve(), legacy)
+        self.config.verify_drained = None
+        self.config.cancel_legacy = old["id"]
+        dispatch.reconcile(self.config)
+        self.assertEqual(old["conclusion"], "cancelled")
+        self.config.cancel_legacy = None
+        self.config.verify_drained = []
+        dispatch.reconcile(self.config)
+        self.assertEqual(link.resolve(), stable)
+        self.config.verify_drained = None
+        self.build.side_effect = dispatch.Unresolved("Cannot read guest.")
+        with self.assertRaises(dispatch.Unresolved):
+            self.process((SHA, old["id"]))
+        self.config.verify_drained = []
+        self.config.switch_release = (link, stable, legacy)
+        with self.assertRaisesRegex(dispatch.VerificationError, "Unpublished"):
+            dispatch.reconcile(self.config)
+        self.assertEqual(link.resolve(), stable)
+        self.build.side_effect = None
+        self.resume()
+        dispatch.reconcile(self.config)
+        self.assertEqual(link.resolve(), legacy)
+        self.assertEqual(self.github.runs[-1]["conclusion"], "success")
+        self.assertEqual(len(list((root / "ci-logs").glob("handoff-release-*.json"))), 2)
 
 
 class ActionsTest(WorkspaceTest):

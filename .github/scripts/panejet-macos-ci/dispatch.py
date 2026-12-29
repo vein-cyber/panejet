@@ -13,8 +13,8 @@ import uuid
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from vm import (ENV, GIT, REMOTE, SHA, Blocked, Unresolved, VerificationError, build, output,
-                require_retired_clone, run, save, sync_directory)
+from vm import (ENV, GIT, REMOTE, SHA, Blocked, Unresolved, VerificationError, attempt_records, build, file_digest, output,
+                require_idle_guests, run, save, sync_directory)
 
 
 REPO = "/repos/vein-cyber/panejet"
@@ -98,16 +98,21 @@ def matching_check(config, check, head, binding):
             and check["external_id"] == binding and check["head_sha"] == head)
 
 
-def matching_checks(config, token, head, binding):
+def checks_for_head(token, head):
     page = 1
     while True:
         query = urlencode({"filter": "all", "check_name": CHECK_NAME,
                            "per_page": 100, "page": page})
         runs = api(f"{REPO}/commits/{head}/check-runs?{query}", token)["check_runs"]
-        yield from (check for check in runs if matching_check(config, check, head, binding))
+        yield from runs
         if len(runs) < 100:
             return
         page += 1
+
+
+def matching_checks(config, token, head, binding):
+    return (check for check in checks_for_head(token, head)
+            if matching_check(config, check, head, binding))
 
 
 def latest_check(config, token, head, binding):
@@ -127,6 +132,10 @@ def require_current(config, number, head, base, sha):
 
 def identity(state):
     return f"Generation {state['generation']}"
+
+
+def check_summary(check):
+    return (check.get("output") or {}).get("summary") or ""
 
 
 def start_generation(config, token, number, head, base, sha, previous):
@@ -155,7 +164,7 @@ def start_generation(config, token, number, head, base, sha, previous):
 
 def remember_check(config, record, state, check):
     if (not matching_check(config, check, state["head"], state["binding"])
-            or check["output"]["summary"] != identity(state)
+            or check_summary(check) != identity(state)
             or check["status"] != "in_progress"
             or (state["previous"] is not None and check["id"] <= state["previous"])):
         raise VerificationError("Unexpected check creation receipt.")
@@ -166,7 +175,7 @@ def remember_check(config, record, state, check):
 def generation_check(config, token, record, state):
     if "check" not in state:
         matches = [check for check in matching_checks(config, token, state["head"], state["binding"])
-                   if check["output"]["summary"] == identity(state)]
+                   if check_summary(check) == identity(state)]
         if len(matches) != 1:
             raise VerificationError("Check creation is unconfirmed. Inspect this generation.")
         remember_check(config, record, state, matches[0])
@@ -174,7 +183,7 @@ def generation_check(config, token, record, state):
     check = api(f"{REPO}/check-runs/{state['check']}", token)
     if (check["id"] != state["check"]
             or not matching_check(config, check, state["head"], state["binding"])
-            or check["output"]["summary"].splitlines()[0] != identity(state)):
+            or check_summary(check).partition("\n")[0] != identity(state)):
         raise VerificationError("Stored check binding does not match GitHub.")
     return check
 
@@ -262,7 +271,7 @@ def finish_generation(config, record):
         f"{result['summary']}"
     )
     if check["status"] == "completed":
-        if check["conclusion"] != result["conclusion"] or check["output"]["summary"] != summary:
+        if check["conclusion"] != result["conclusion"] or check_summary(check) != summary:
             raise VerificationError("Check closed with a different result; inspect the generation.")
     else:
         state["publication_requested"] = True
@@ -274,7 +283,7 @@ def finish_generation(config, record):
         if (check["id"] != state["check"]
                 or not matching_check(config, check, head, state["binding"])
                 or check["status"] != "completed" or check["conclusion"] != result["conclusion"]
-                or check["output"]["summary"] != summary):
+                or check_summary(check) != summary):
             raise VerificationError("Check completion receipt did not match the local result.")
     state["published"] = True
     save(record, state)
@@ -306,13 +315,12 @@ def process(config, number, head, base, rebuild=None):
     latest = max(checks, key=lambda run: run["id"], default=None)
     if rebuild is None and latest is not None:
         return
+    require_idle_guests(config.directory)
     generations = (config.directory / "ci-logs" / f"pr-{number}-{sha}").glob("*/generation.json")
     for record in generations:
         state = json.loads(record.read_text())
         if not state.get("published"):
             raise VerificationError("This binding has an unresolved generation. Inspect its local record.")
-        if state["result"].get("fenced"):
-            require_retired_clone(record.parent)
     if rebuild is None:
         previous = None
     else:
@@ -337,6 +345,129 @@ def open_prs(token):
         page += 1
 
 
+def generation_records(config):
+    return sorted((config.directory / "ci-logs").glob("pr-*/*/generation.json"))
+
+
+def service_check(config, check):
+    binding = check.get("external_id") or ""
+    parts = binding.split(":")
+    return (len(parts) == 6 and parts[:2] == ["v1", str(REPO_ID)]
+            and parts[2].isdigit() and all(SHA.fullmatch(value) for value in parts[3:])
+            and matching_check(config, check, parts[3], binding))
+
+
+def get_service_check(config, token, check_id):
+    check = api(f"{REPO}/check-runs/{check_id}", token)
+    if check["id"] != check_id or not service_check(config, check):
+        raise VerificationError(f"Check {check_id} does not belong to this CI service.")
+    return check
+
+
+def verify_drained(config, check_ids):
+    require_idle_guests(config.directory)
+    token = app_token(config)
+    checks = {}
+    for record in generation_records(config):
+        state = json.loads(record.read_text())
+        if not state.get("published"):
+            raise VerificationError(f"Unpublished generation {record.parent.name} ({record}).")
+    for intent in (config.directory / "ci-logs").glob("handoff-check-*.json"):
+        state = json.loads(intent.read_text())
+        if not state.get("confirmed_at"):
+            check_ids.add(state["check"])
+    for check_id in sorted(check_ids):
+        checks[check_id] = get_service_check(config, token, check_id)
+    # Inspect every binding on the current open heads, including obsolete
+    # bases. Operators supply historical head check IDs from the outgoing log.
+    for pr in open_prs(token):
+        head = pr["head"]["sha"]
+        if not SHA.fullmatch(head):
+            raise VerificationError("Invalid PR head in the drain inventory.")
+        for check in checks_for_head(token, head):
+            if service_check(config, check):
+                checks[check["id"]] = check
+    outstanding = sorted(check["id"] for check in checks.values() if check["status"] != "completed")
+    if outstanding:
+        raise VerificationError(f"Drain blocked by outstanding App checks {outstanding}.")
+    print(f"Drain verified for App {config.app}. Terminal checks: {sorted(checks)}", flush=True)
+    return sorted(checks)
+
+
+def cancel_legacy(config, check_id):
+    require_idle_guests(config.directory)
+    token = app_token(config)
+    check = get_service_check(config, token, check_id)
+    if check_summary(check).startswith("Generation ") or any(
+        json.loads(record.read_text()).get("check") == check_id for record in generation_records(config)
+    ):
+        raise VerificationError("Recover this check with its generation journal.")
+    path = config.directory / "ci-logs" / f"handoff-check-{check_id}.json"
+    summary = f"Cancelled during dispatcher handoff. Binding: {check['external_id']}. Check: {check_id}."
+    intent = {"check": check_id, "app": config.app, "binding": check["external_id"], "summary": summary}
+    if path.exists():
+        saved = json.loads(path.read_text())
+        if any(saved.get(key) != value for key, value in intent.items()):
+            raise VerificationError(f"Handoff intent mismatch for check {check_id}.")
+    if check["status"] == "in_progress":
+        if not path.exists():
+            save(path, {**intent, "requested_at": time.time()})
+        api(f"{REPO}/check-runs/{check_id}", token, {
+            "status": "completed", "conclusion": "cancelled",
+            "output": {"title": "Offline verification cancelled for handoff", "summary": summary},
+        }, method="PATCH")
+        check = get_service_check(config, token, check_id)
+    if (not path.exists() or check["status"] != "completed" or check["conclusion"] != "cancelled"
+            or check_summary(check) != summary):
+        raise VerificationError(f"No confirmed handoff cancellation for check {check_id}.")
+    save(path, {**json.loads(path.read_text()), "confirmed_at": time.time()})
+    print(f"App check {check_id} cancelled. Audit: {path}", flush=True)
+
+
+def confirm_retirement(config, nonce):
+    paths = [path for path in attempt_records(config.directory)
+             if json.loads(path.read_text())["nonce"] == nonce]
+    if len(paths) != 1:
+        raise VerificationError("Expected exactly one attempt for this nonce.")
+    path, = paths
+    attempt = json.loads(path.read_text())
+    if attempt["phase"] != "cloning":
+        raise VerificationError("Only an interrupted clone creation needs retirement confirmation.")
+    require_idle_guests(config.directory, confirming=True)
+    save(path, {**attempt, "retirement_confirmed_at": time.time()})
+    print(f"Operator confirmed clone retirement: {path}", flush=True)
+
+
+def switch_release(config, checks, link, expected, target):
+    if not link.is_symlink() or link.resolve(strict=True) != expected.resolve(strict=True):
+        raise VerificationError("Installed release link does not match the expected outgoing release.")
+    target = target.resolve(strict=True)
+    scripts = ("dispatch.py", "vm.py", "guest.sh", "guest-control.sh")
+    digests = {}
+    for directory in (expected.resolve(strict=True), target):
+        digests[str(directory)] = {}
+        for name in scripts:
+            script = directory / name
+            if name == "guest-control.sh" and not script.exists():
+                continue  # The legacy launcher used guest.sh directly.
+            with script.open("rb") as stream:
+                digests[str(directory)][name] = file_digest(stream)
+    audit = config.directory / "ci-logs" / f"handoff-release-{uuid.uuid4().hex}.json"
+    record = {"app": config.app, "link": str(link), "outgoing": str(expected.resolve()),
+              "incoming": str(target), "checks": checks, "script_sha256": digests,
+              "requested_at": time.time()}
+    save(audit, record)
+    temporary = link.with_name(f".{link.name}-{uuid.uuid4().hex}")
+    try:
+        temporary.symlink_to(target, target_is_directory=True)
+        os.replace(temporary, link)
+        sync_directory(link.parent)
+    finally:
+        temporary.unlink(missing_ok=True)
+    save(audit, {**record, "switched_at": time.time()})
+    print(f"Switched {link} to {target} under dispatch.lock. Audit: {audit}", flush=True)
+
+
 def reconcile(config):
     for filename in (config.directory, config.key):
         properties = filename.stat()
@@ -350,6 +481,17 @@ def reconcile(config):
     sync_directory(config.directory)
     with (config.directory / "dispatch.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if config.verify_drained is not None:
+            checks = verify_drained(config, set(config.verify_drained))
+            if getattr(config, "switch_release", None):
+                switch_release(config, checks, *config.switch_release)
+            return
+        if config.cancel_legacy is not None:
+            cancel_legacy(config, config.cancel_legacy)
+            return
+        if getattr(config, "confirm_retirement", None):
+            confirm_retirement(config, config.confirm_retirement)
+            return
         if config.rebuild:
             pr, head, base, sha, check_id = config.rebuild
             if not SHA.fullmatch(sha) or not check_id.isdecimal() or int(check_id) <= 0:
@@ -358,7 +500,7 @@ def reconcile(config):
             return
 
         failed = False
-        for record in sorted(logs.glob("pr-*/*/generation.json")):
+        for record in generation_records(config):
             try:
                 finish_generation(config, record)
             except Exception as exc:
@@ -386,10 +528,18 @@ if __name__ == "__main__":
     parser.add_argument("--app", type=int, required=True)
     parser.add_argument("--installation", type=int, required=True)
     parser.add_argument("--key", type=Path, required=True)
-    parser.add_argument("--rebuild", nargs=5, metavar=("PR", "HEAD", "BASE", "MERGE", "CHECK_ID"),
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--rebuild", nargs=5, metavar=("PR", "HEAD", "BASE", "MERGE", "CHECK_ID"),
                         help="Rebuild the exact binding of a completed failed App check")
+    modes.add_argument("--verify-drained", nargs="*", type=int, metavar="HISTORICAL_CHECK_ID")
+    modes.add_argument("--cancel-legacy", type=int, metavar="CHECK_ID")
+    modes.add_argument("--confirm-retirement", metavar="ATTEMPT_NONCE")
+    parser.add_argument("--switch-release", nargs=3, type=Path, metavar=("LINK", "OUTGOING", "INCOMING"))
+    config = parser.parse_args()
+    if config.switch_release and config.verify_drained is None:
+        parser.error("--switch-release requires --verify-drained")
     try:
-        reconcile(parser.parse_args())
+        reconcile(config)
     except VerificationError as error:
         raise SystemExit(str(error)) from None
     except Exception as error:

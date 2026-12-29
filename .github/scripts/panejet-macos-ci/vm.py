@@ -259,12 +259,14 @@ class Attempt:
         raise Retryable("Aqua did not become ready in the boot window.")
 
     def transfer(self, archive):
+        self.require_time()
         self.guest("/bin/mkdir", "-m", "755", self.incoming)
         target = f"{self.incoming}/source.tar"
         receipt_lost = False
         with archive.open("rb") as stream:
             digest = file_digest(stream)
             stream.seek(0)
+            self.require_time()
             # A published file means the writer closed stdin successfully.
             try:
                 self.guest("/bin/bash", "-c", f"'umask 077; /bin/cat > {target}.tmp && "
@@ -287,18 +289,23 @@ class Attempt:
             raise VerificationError("Guest input checksum mismatch.")
         if receipt_lost:
             self.event("Recovered the transferred archive by checking its digest.")
+        self.require_time()
         self.guest("/usr/bin/tar", "--no-same-owner", "-xf", target, "-C", self.incoming)
+        self.require_time()
         self.guest("/bin/chmod", "-R", "a+rX", f"{self.incoming}/source.git")
 
     def prepare(self, template, number, ref):
+        self.require_time()
         self.job.mkdir(mode=0o700)
         archive = freeze_source(self.job, number, self.sha, ref)
         if require_isolation(template, self.directory)["State"] != "stopped":
             raise VerificationError("CI template must be powered off.")
+        self.require_time()
         self.update(phase="cloning")
         run(PRLCTL, "clone", template, "--name", self.name, "--dst", self.job, timeout=300)
         vm = require_isolation(self.name, self.job)["ID"]
         self.update(vm=vm, phase="preparing")
+        self.require_time()
         try:
             run(PRLCTL, "start", vm)
         except subprocess.SubprocessError:
@@ -306,7 +313,12 @@ class Attempt:
                 raise
             self.event("Recovered the VM start receipt by confirming the clone is running.")
         self.wait_for_guest()
+        self.require_time()
         self.transfer(archive)
+
+    def require_time(self):
+        if time.time() >= self.deadline:
+            raise VerificationError("Build deadline expired.")
 
     def observe(self):
         # Read-only RPCs are safe to repeat. Launch is never replayed.
@@ -395,6 +407,9 @@ class Attempt:
 
     def execute(self, template, number, ref):
         phase = self.record["phase"]
+        if phase == "new" and time.time() >= self.deadline:
+            self.update(phase="cleanup", outcome="failed", reason="Build deadline expired.")
+            phase = "cleanup"
         if phase == "new":
             # Enter staging before the first side effect. This branch runs once.
             self.update(phase="staging")
@@ -427,7 +442,9 @@ class Attempt:
         elif phase in ("staging", "preparing"):
             self.update(phase="cleanup", outcome="failed", reason="Host interrupted before launch.")
         elif phase == "cloning":
-            raise Unresolved("Clone creation was not confirmed. Retained clone files.")
+            if not self.record.get("retirement_confirmed_at"):
+                raise Unresolved("Clone creation was not confirmed. Retained clone files.")
+            self.update(phase="finished", outcome="failed", reason="Operator verified clone retirement.")
         elif phase == "launched":
             require_isolation(self.record["vm"], self.job)
 
@@ -544,7 +561,8 @@ def build(template, directory, number, sha, *, history, deadline, verify_current
             sync_directory(history)
             record = {"sha": sha, "index": index, "nonce": uuid.uuid4().hex, "phase": "new"}
             save(state, record)
-        if record["phase"] == "new":
+        if record["phase"] == "new" and time.time() < deadline:
+            require_idle_guests(directory)
             verify_current()
         attempt = Attempt(directory, path, record, deadline)
         try:
@@ -566,15 +584,27 @@ def build(template, directory, number, sha, *, history, deadline, verify_current
     raise VerificationError(f"Guest infrastructure retry budget exhausted ({MAX_ATTEMPTS} attempts).")
 
 
-def require_retired_clone(history):
+def attempt_records(directory):
+    attempts = list(directory.glob("ci-logs/pr-*/*/attempt-*/attempt.json"))
+    attempts.extend(directory.glob("diagnostic-*/attempt-*/attempt.json"))
+    return attempts
+
+
+def require_idle_guests(directory, *, confirming=False):
     registered = json.loads(output(PRLCTL, "list", "-a", "-j"))
-    for state in history.glob("attempt-*/attempt.json"):
+    for state in attempt_records(directory):
         attempt = json.loads(state.read_text())
         name = f"PaneJet-PJ{attempt['nonce'].upper()}"
         uuid_ = attempt.get("vm")
         if any(item["name"] == name or (uuid_ and item["uuid"].strip("{}") == uuid_.strip("{}"))
                for item in registered):
-            raise VerificationError("Unresolved clone is still registered. Inspect it before rebuilding.")
+            raise Unresolved(f"Clone {uuid_ or name} is still registered. Inspect {state}.")
+        if (not confirming and attempt["phase"] == "cloning"
+                and not attempt.get("retirement_confirmed_at")):
+            raise Unresolved(f"Clone creation is unconfirmed. Inspect {state}.")
+    for item in registered:
+        if item["name"].startswith("PaneJet-PJ"):
+            raise Unresolved(f"Clone {item['uuid']} is still registered ({item['name']}).")
 
 
 if __name__ == "__main__":

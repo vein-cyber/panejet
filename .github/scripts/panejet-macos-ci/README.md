@@ -127,11 +127,16 @@ working on an active request.
 
 After a host interruption, use the usual wake command. The installed dispatcher
 checks for the existing guest claim or App check receipt and resumes the same
-generation. If a clone remains registered after a terminal failure, use the
-attempt ledger to identify its exact UUID and directory. On the trusted host,
-preserve its diagnostics and retire only that clone before requesting a rebuild.
-If the ledger cannot establish a check or workload outcome, keep the gate closed
-and correlate the journal, registered clones and GitHub check history.
+generation. A registered CI clone blocks new vm guests across all PRs and
+entry points, including manual rebuilds. Use the attempt ledger to identify
+the exact UUID and directory, preserve its diagnostics and retire only that
+clone. If a clone command was interrupted before recording a UUID, pause the
+producer and verify that both Parallels registration and the old clone
+operation are gone. Then run the trusted dispatcher with its usual options and
+`--confirm-retirement ATTEMPT_NONCE`. It verifies the registry and records the
+operator confirmation. Wake the dispatcher to close the interrupted attempt
+or recover the original check. Keep the gate closed whenever the ledger,
+registry and GitHub check history disagree.
 
 To rebuild an unchanged PR after a terminal App failure, copy the current
 PR number, head, base, test merge SHA and the latest failed App check ID.
@@ -169,22 +174,57 @@ shellcheck .github/scripts/panejet-macos-ci/*.sh
 actionlint .github/workflows/panejet-macos-ci.yml
 ```
 
-For an authorized rollout, drain the old one-shot dispatcher and any retained
-clones. Stage `dispatch.py`, `vm.py`, `guest.sh` and `guest-control.sh` as a
-single reviewed release in a private installed directory. Keep the previous
-release, the CI state directory, logs, App credentials and existing lock path.
-Switch the trusted host job to the staged release as a unit and preserve the
-same on-demand queue, permissions and branch rules. The App check name and
-external binding are compatible with the previous Actions verifier. Review
-the workflow on a draft test PR with the two required checks enforced.
+For an authorized rollout, stage `dispatch.py`, `vm.py`, `guest.sh` and
+`guest-control.sh` as a single reviewed release in a private installed
+directory. Keep the outgoing release, CI state, queue, App credentials and
+lock path. Use the following cutover procedure in both directions.
+
+1. Pause wake producers, including manual rebuilds and standalone diagnostics.
+   Disable delivery for the one-shot launchd job without killing a running
+   dispatcher. Let the outgoing process finish and verify that there are no
+   queued invocations or processes waiting on `dispatch.lock`. Preserve
+   pending wake intent for replay after the switch. Keep all producers paused
+   through the switch. An old command may already have loaded its scripts
+   before it gets the shared lock.
+2. Inventory old check IDs, including displaced heads and closed PRs, with the
+   outgoing host's logs and GitHub check history. Record the IDs along with the
+   outgoing and incoming release identifiers. The verifier discovers checks
+   on current open PR heads and reads every local generation and pending
+   cancellation journal. Supply historical check IDs that this automatic
+   inventory cannot discover. Postpone the switch if inventory is incomplete.
+3. Run the staged, reviewed dispatcher by its physical path with the usual
+   service arguments and `--verify-drained HISTORICAL_CHECK_ID ...`. Omit the
+   IDs only if the inventory found no historical checks. This read-only mode
+   refuses registered or unconfirmed clones, unpublished generations and
+   nonterminal App checks. Resolve journaled generations with the outgoing
+   release before switching. For an orphaned legacy in-progress check with
+   no generation journal or outstanding result publication, run
+   `--cancel-legacy CHECK_ID` in the same paused
+   window, using its exact App check ID. This verifies the repository, App,
+   check and binding and records a durable cancellation intent and receipt.
+   Never use it on a journaled run or a completed check.
+4. With producers still paused, repeat the same drain command with
+   `--switch-release LIVE_LINK OUTGOING_DIR INCOMING_DIR`. Use a private
+   symlink for `LIVE_LINK`, with the launchd job configured to use that link.
+   The command verifies the outgoing target, repeats the drain check under
+   the shared lock, atomically swaps the link and records a handoff audit in
+   `ci-logs`. If the command is interrupted, compare the link with the audit
+   intent before re-enabling producers. For older installations without a
+   release symlink, establish one during the same paused window before using
+   this command.
+5. Resume launchd and the wake producers, then replay any pending wake. Keep
+   the same queue, permissions and branch rules. Review the workflow on a
+   draft test PR with the two required checks enforced. If a current binding
+   was cancelled at handoff, use the incoming release's same-commit rebuild
+   procedure. On a legacy release, update the PR to obtain a new test merge.
 
 ## Rollback
 
-To revert just the stability update, drain the dispatcher, resolve or record
-any in-progress generations and retained clones, and switch the installed job
-back to the previous reviewed release. Keep the state and logs so the new
-release can reconcile its outstanding checks if restored. Revert the workflow
-changes separately while retaining both required contexts and their App IDs.
+To revert just the stability update, use the same cutover procedure with the
+release directories reversed. Run the verifier from the release that supports
+the drain protocol. A blocked drain leaves the outgoing release responsible
+for recovery. Retain both required contexts and their App IDs if you revert
+the workflow separately.
 
 To revert the entire offline CI migration, use the following order.
 
