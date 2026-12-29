@@ -128,7 +128,10 @@ working on an active request.
 After a host interruption, use the usual wake command. The installed dispatcher
 checks for the existing guest claim or App check receipt and resumes the same
 generation. A registered CI clone blocks new vm guests across all PRs and
-entry points, including manual rebuilds. Use the attempt ledger to identify
+entry points, including manual rebuilds. Normal dispatch still classifies
+the complete PR diff and can publish Pages-only evidence while an unrelated
+clone is retained. An unavailable classification cannot pass, and a PR
+that requires a build waits for the global clone gate. Use the attempt ledger to identify
 the exact UUID and directory, preserve its diagnostics and retire only that
 clone. If a clone command was interrupted before recording a UUID, pause the
 producer and verify that both Parallels registration and the old clone

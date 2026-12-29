@@ -83,7 +83,7 @@ def pages_only(directory, base, head):
             REMOTE, base, head, timeout=300)
         bases = output(*git, "merge-base", "--all", base, head).splitlines()
         if len(bases) != 1:
-            raise RuntimeError("Unable to establish a unique merge base")
+            raise VerificationError("Unable to establish a unique merge base.")
         paths = output(*git, "diff", "--no-relative", "--no-renames", "--no-ext-diff",
                        "--no-textconv", "--name-only", "-z", bases[0].decode(), head).split(b"\0")[:-1]
         return bool(paths) and all(path.startswith(b".github/pages/") for path in paths)
@@ -218,17 +218,21 @@ def finish_generation(config, record):
             if "pages" not in state:
                 verify_current()
                 state["pages"] = pages_only(config.directory, base, head)
+                if type(state["pages"]) is not bool:
+                    raise VerificationError("Unable to classify the complete PR diff.")
                 save(record, state)
-            if state["pages"]:
+            if state["pages"] is True:
                 evidence = "Static Pages paths only."
                 attempts = 0
-            else:
+            elif state["pages"] is False:
                 result = build(config.template, config.directory, number, sha,
                                history=record.parent, deadline=state["deadline"],
                                verify_current=verify_current)
                 attempts = result["attempts"]
                 evidence = (f"ReleaseLocal arm64 and x86_64. GhosttyTests on Aqua arm64: "
                             f"{result['passedTests']} passed, 0 failed.")
+            else:
+                raise VerificationError("Unable to classify the complete PR diff.")
             if time.time() >= state["deadline"]:
                 raise VerificationError("Build deadline expired.")
             verify_current()
@@ -315,7 +319,8 @@ def process(config, number, head, base, rebuild=None):
     latest = max(checks, key=lambda run: run["id"], default=None)
     if rebuild is None and latest is not None:
         return
-    require_idle_guests(config.directory)
+    if rebuild is not None:
+        require_idle_guests(config.directory)
     generations = (config.directory / "ci-logs" / f"pr-{number}-{sha}").glob("*/generation.json")
     for record in generations:
         state = json.loads(record.read_text())

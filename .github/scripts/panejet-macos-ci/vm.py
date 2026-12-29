@@ -302,6 +302,8 @@ class Attempt:
             raise VerificationError("CI template must be powered off.")
         self.require_time()
         self.update(phase="cloning")
+        if self.expire_unsent():
+            return
         run(PRLCTL, "clone", template, "--name", self.name, "--dst", self.job, timeout=300)
         vm = require_isolation(self.name, self.job)["ID"]
         self.update(vm=vm, phase="preparing")
@@ -319,6 +321,29 @@ class Attempt:
     def require_time(self):
         if time.time() >= self.deadline:
             raise VerificationError("Build deadline expired.")
+
+    def expire_unsent(self):
+        if time.time() < self.deadline:
+            return False
+        # Only the issuing process knows the request hasn't been sent. A
+        # restart that sees the intent must still treat issuance as unknown.
+        self.update(phase="cleanup", outcome="failed", reason="Build deadline expired.")
+        return True
+
+    def launch(self):
+        if self.expire_unsent():
+            return
+        self.update(phase="launched")
+        self.event("Guest launch intent persisted.")
+        if self.expire_unsent():
+            return
+        try:
+            self.control("launch")
+        except Retryable:
+            self.update(launch_transport_lost=True)
+            self.event("Launch transport failed. Inspecting the guest claim.")
+        except VerificationError:
+            self.event("Launch receipt unavailable. Inspecting the guest claim.")
 
     def observe(self):
         # Read-only RPCs are safe to repeat. Launch is never replayed.
@@ -407,8 +432,7 @@ class Attempt:
 
     def execute(self, template, number, ref):
         phase = self.record["phase"]
-        if phase == "new" and time.time() >= self.deadline:
-            self.update(phase="cleanup", outcome="failed", reason="Build deadline expired.")
+        if phase == "new" and self.expire_unsent():
             phase = "cleanup"
         if phase == "new":
             # Enter staging before the first side effect. This branch runs once.
@@ -427,18 +451,8 @@ class Attempt:
                             reason=str(error) if isinstance(error, VerificationError)
                             else "Offline preparation failed.")
             else:
-                if time.time() >= self.deadline:
-                    self.update(phase="cleanup", outcome="failed", reason="Build deadline expired.")
-                else:
-                    self.update(phase="launched")
-                    self.event("Submitting the guest workload once.")
-                    try:
-                        self.control("launch")
-                    except Retryable:
-                        self.update(launch_transport_lost=True)
-                        self.event("Launch transport failed. Inspecting the guest claim.")
-                    except VerificationError:
-                        self.event("Launch receipt unavailable. Inspecting the guest claim.")
+                if self.record["phase"] != "cleanup":
+                    self.launch()
         elif phase in ("staging", "preparing"):
             self.update(phase="cleanup", outcome="failed", reason="Host interrupted before launch.")
         elif phase == "cloning":

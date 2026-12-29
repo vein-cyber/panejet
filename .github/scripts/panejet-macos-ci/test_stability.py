@@ -45,6 +45,7 @@ class GuestTransport:
         self.faults = list(faults)
         self.code = code
         self.guests = {}
+        self.requests = []
         self.launches = []
         self.reads = 0
         self.transfers = 0
@@ -59,6 +60,7 @@ class GuestTransport:
 
     def run(self, *args, **kwargs):
         _, action, target, *command = args
+        self.requests.append(action)
         if action == "clone":
             self.guests[command[1]] = "stopped"
         elif action == "start":
@@ -229,6 +231,67 @@ class AttemptTest(WorkspaceTest):
         self.assertEqual(self.record(1)["phase"], "finished")
         self.assertFalse(guest.guests)
         self.assertFalse((self.history / "attempt-1" / "clone").exists())
+
+    def check_deadline_after_intent(self, phase, guest, *, deadline=1010):
+        save = vm.save
+
+        def persist_then_expire(path, record):
+            save(path, record)
+            if record["phase"] == phase:
+                self.clock.now = deadline
+
+        with patch.object(vm, "save", side_effect=persist_then_expire):
+            with self.assertRaisesRegex(vm.VerificationError, "deadline expired"):
+                self.build(deadline=deadline)
+        self.assertFalse(guest.guests)
+        self.assertFalse((self.history / "attempt-1" / "clone").exists())
+        self.assertEqual(self.record(1)["phase"], "finished")
+        self.assertEqual(self.record(1)["outcome"], "failed")
+
+    def test_clone_not_sent_when_clone_intent_persistence_crosses_deadline(self):
+        guest = self.inject()
+        try:
+            self.check_deadline_after_intent("cloning", guest)
+        finally:
+            self.assertNotIn("clone", guest.requests)
+
+    def test_start_not_sent_when_clone_registration_persistence_crosses_deadline(self):
+        guest = self.inject()
+        self.check_deadline_after_intent("preparing", guest)
+        self.assertNotIn("start", guest.requests)
+        self.assertIn("delete", guest.requests)
+
+    def test_launch_not_sent_when_launch_intent_persistence_crosses_deadline(self):
+        guest = self.inject()
+        try:
+            self.check_deadline_after_intent("launched", guest)
+        finally:
+            self.assertFalse(guest.launches)
+
+    def test_restart_preserves_unknown_issuance_after_an_intent_write(self):
+        save = vm.save
+        for phase in ("cloning", "launched"):
+            with self.subTest(phase=phase):
+                guest = self.inject()
+                self.history = self.root / phase
+                self.history.mkdir()
+                self.clock.now = 1000
+
+                def persist_then_crash(path, record):
+                    save(path, record)
+                    if record["phase"] == phase:
+                        raise KeyboardInterrupt
+
+                with patch.object(vm, "save", side_effect=persist_then_crash):
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.build(deadline=1010)
+                self.clock.now = 1010
+                with self.assertRaises(vm.Unresolved):
+                    self.build(deadline=1010)
+                self.assertEqual(self.record(1)["phase"], phase)
+                self.assertFalse(guest.launches)
+                self.assertNotIn("delete", guest.requests)
+                self.assertTrue((self.history / "attempt-1" / "clone").exists())
 
     def test_before_transfer_retries_after_verified_cleanup(self):
         guest = self.inject("before-transfer")
@@ -524,6 +587,34 @@ class DispatchTest(WorkspaceTest):
         self.build.assert_not_called()
         self.assertTrue(self.github.runs[0]["output"]["summary"].endswith("Static Pages paths only."))
 
+    def test_mixed_wake_runs_pages_classification_despite_retained_clone(self):
+        self.registered.append({"name": "PaneJet-PJ-retained", "uuid": "old-uuid"})
+        inputs = []
+        for number, character in ((6, "d"), (7, "a"), (8, "e")):
+            inputs.append({"number": number, "head": {"sha": character * 40},
+                           "base": {"sha": BASE, "ref": "main", "repo": {"id": dispatch.REPO_ID}}})
+        verified = {pr["number"]: {"mergeable": True, "merge_commit_sha": str(pr["number"]) * 40}
+                    for pr in inputs}
+
+        def classify(directory, base, head):
+            if head == "e" * 40:
+                raise subprocess.CalledProcessError(1, "git diff")
+            return head == HEAD
+
+        self.pages.side_effect = classify
+        self.build.side_effect = vm.build
+        with patch.object(dispatch, "open_prs", return_value=inputs), \
+             patch.object(dispatch, "current_pr", side_effect=lambda token, number, *args: verified[number]), \
+             patch.object(dispatch, "require_current", return_value="credential"), \
+             patch.object(vm.Attempt, "prepare", autospec=True) as prepare:
+            with self.assertRaisesRegex(dispatch.VerificationError, "need attention"):
+                dispatch.reconcile(self.config)
+            prepare.assert_not_called()
+        self.assertEqual(self.pages.call_count, 3)
+        self.assertEqual([run["conclusion"] for run in self.github.runs], [None, "success", "failure"])
+        self.assertTrue(self.github.runs[1]["output"]["summary"].endswith("Static Pages paths only."))
+        self.assertEqual(self.build.call_count, 1)
+
     def test_paginates_and_ignores_a_different_publisher_and_binding(self):
         old = self.github.add()
         for _ in range(105):
@@ -544,6 +635,7 @@ class DispatchTest(WorkspaceTest):
         self.registered.append({"name": "renamed-guest", "uuid": "old-uuid", "status": "running"})
         old_binding = dispatch.binding_for(6, HEAD, BASE, SHA)
         failed = self.github.add(external_id=old_binding)
+        self.build.side_effect = vm.build
         with patch.object(dispatch, "require_current", return_value="credential"):
             changed = {"mergeable": True, "merge_commit_sha": "e" * 40}
             with patch.object(dispatch, "current_pr", return_value=changed):
@@ -554,8 +646,9 @@ class DispatchTest(WorkspaceTest):
                 dispatch.process(self.config, 7, "d" * 40, BASE, (SHA, 100))
             with self.assertRaisesRegex(dispatch.VerificationError, "old-uuid"):
                 dispatch.process(self.config, 6, HEAD, BASE, (SHA, failed["id"]))
-        self.build.assert_called_once()
-        self.assertEqual(len(self.github.runs), 2)
+        self.assertEqual(self.build.call_count, 3)
+        self.assertEqual(len(self.github.runs), 4)
+        self.assertTrue(all(check["status"] == "in_progress" for check in self.github.runs[-2:]))
 
     def test_unconfirmed_clone_issuance_blocks_until_retirement_is_attested(self):
         root = self.config.directory
@@ -563,8 +656,9 @@ class DispatchTest(WorkspaceTest):
         attempt.mkdir(parents=True)
         state = attempt / "attempt.json"
         vm.save(state, {"nonce": "a" * 32, "phase": "cloning"})
-        with self.assertRaisesRegex(dispatch.VerificationError, "Clone creation is unconfirmed"):
-            self.process()
+        with patch.object(dispatch, "build", side_effect=vm.build):
+            with self.assertRaisesRegex(dispatch.VerificationError, "Clone creation is unconfirmed"):
+                self.process()
         self.config.confirm_retirement = "a" * 32
         self.registered.append({"name": "PaneJet-PJ" + "A" * 32, "uuid": "orphan-uuid"})
         with self.assertRaisesRegex(dispatch.VerificationError, "still registered"):
@@ -572,7 +666,7 @@ class DispatchTest(WorkspaceTest):
         self.registered.clear()
         dispatch.reconcile(self.config)
         self.assertIn("retirement_confirmed_at", json.loads(state.read_text()))
-        self.process()
+        self.resume()
         self.build.assert_called_once()
 
     def test_historical_orphan_cancellation_recovers_lost_receipt(self):
