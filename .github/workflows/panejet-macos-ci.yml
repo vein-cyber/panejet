@@ -64,6 +64,7 @@ jobs:
     timeout-minutes: 95
     permissions:
       checks: read
+      pull-requests: read
     steps:
       - name: Verify the dedicated PaneJet CI App's tested merge commit
         env:
@@ -98,42 +99,72 @@ jobs:
 
           name = "PaneJet offline macOS evidence"
           external = f"v1:1324601074:{pr}:{head}:{base}:{tested}"
-          url = f"https://api.github.com/repos/vein-cyber/panejet/commits/{head}/check-runs"
-          request = urllib.request.Request(
-              f"{url}?filter=all&per_page=100&check_name=PaneJet%20offline%20macOS%20evidence",
-              headers={
+          repo = "https://api.github.com/repos/vein-cyber/panejet"
+          print(f"PR #{pr} head {head} base {base} test merge {tested}", flush=True)
+
+          def get(path):
+              request = urllib.request.Request(repo + path, headers={
                   "Authorization": f"Bearer {os.environ['GH_TOKEN']}",
                   "Accept": "application/vnd.github+json",
                   "X-GitHub-Api-Version": "2022-11-28",
-              },
-          )
+              })
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  return json.load(response)
+
+          def newest_check():
+              page = 1
+              latest = None
+              while True:
+                  runs = get(f"/commits/{head}/check-runs?filter=all&per_page=100"
+                             f"&check_name=PaneJet%20offline%20macOS%20evidence&page={page}")["check_runs"]
+                  for run in runs:
+                      if (run["name"] == name and run["app"]["id"] == int(app)
+                              and run["head_sha"] == head and run["external_id"] == external
+                              and (latest is None or run["id"] > latest["id"])):
+                          latest = run
+                  if len(runs) < 100:
+                      return latest
+                  page += 1
+
+          def current_merge_ready():
+              current = get(f"/pulls/{pr}")
+              if (current["state"] != "open" or current["number"] != int(pr)
+                      or current["base"]["repo"]["id"] != 1324601074
+                      or current["base"]["ref"] != "main" or current["base"]["sha"] != base
+                      or current["head"]["sha"] != head or current["mergeable"] is False):
+                  raise SystemExit("This Actions run does not match the current PR test merge")
+              if current["mergeable"] is None:
+                  return False
+              if current["mergeable"] is not True or current["merge_commit_sha"] != tested:
+                  raise SystemExit("This Actions run does not match the current PR test merge")
+              return True
+
           deadline = time.monotonic() + 90 * 60
           while time.monotonic() < deadline:
               try:
-                  with urllib.request.urlopen(request, timeout=20) as response:
-                      runs = json.load(response)["check_runs"]
+                  latest = newest_check()
+                  if latest and latest["status"] == "completed" and latest["conclusion"] == "success":
+                      if not current_merge_ready():
+                          latest = None
               except (TimeoutError, urllib.error.URLError):
-                  runs = []
-              matches = [
-                  run for run in runs
-                  if run["name"] == name and run["app"]["id"] == int(app)
-                  and run["head_sha"] == head and run["external_id"] == external
-              ]
-              if matches:
-                  latest = max(matches, key=lambda run: run["id"])
-                  if latest["status"] == "completed":
-                      if latest["conclusion"] != "success":
-                          raise SystemExit("Offline verification failed")
-                      summary = latest["output"]["summary"].splitlines()[-1]
-                      if (pages == "true" and summary == "Static Pages paths only.") or (
-                          pages == "false" and re.fullmatch(
-                              r"ReleaseLocal arm64 and x86_64\. GhosttyTests on Aqua arm64: "
-                              r"[1-9][0-9]* passed, 0 failed\.", summary
-                          )
-                      ):
-                          print(f"Verified App check {latest['id']} for {tested}")
-                          break
-                      raise SystemExit("Offline evidence does not match the required CI mode")
+                  latest = None
+              if latest and latest["status"] == "completed":
+                  if latest["conclusion"] != "success":
+                      raise SystemExit(f"Offline verification failed (App check {latest['id']})")
+                  summary = (latest["output"]["summary"] or "").splitlines()
+                  evidence = summary[-1] if summary else ""
+                  if (pages == "true" and evidence == "Static Pages paths only.") or (
+                      pages == "false" and re.fullmatch(
+                          r"ReleaseLocal arm64 and x86_64\. GhosttyTests on Aqua arm64: "
+                          r"[1-9][0-9]* passed, 0 failed\.", evidence
+                      )
+                  ):
+                      verified = f"Verified App check {latest['id']} for PR #{pr} merge {tested}"
+                      print(verified)
+                      with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as output:
+                          print(verified, file=output)
+                      break
+                  raise SystemExit("Offline evidence does not match the required CI mode")
               time.sleep(20)
           else:
               raise SystemExit("Timed out waiting for offline macOS evidence")

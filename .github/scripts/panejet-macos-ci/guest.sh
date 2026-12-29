@@ -4,7 +4,7 @@ umask 077
 
 sha=$1
 source=$2
-work=/private/var/tmp/panejet-ci
+work=$3
 home=/Users/ciuser
 cache=$home/PaneJetOffline
 tools=/opt/panejet-ci
@@ -13,11 +13,10 @@ developer=$tools/root-xcode/Xcode.app/Contents/Developer
 [[ $(/usr/bin/id -u) == 0 && $(/usr/bin/uname -m) == arm64 ]]
 [[ $(/usr/bin/stat -f %Su /dev/console) == ciuser ]]
 uid=$(/usr/bin/id -u ciuser)
-if /usr/sbin/dseditgroup -o checkmember -m ciuser admin | /usr/bin/grep -q '^yes'; then
-  exit 1
-fi
+membership_status=0
+membership=$(/usr/sbin/dseditgroup -o checkmember -m ciuser admin) || membership_status=$?
+[[ "$membership_status" == 67 && "$membership" == 'no ciuser is NOT a member of admin' ]]
 
-/bin/mkdir -m 711 "$work"
 /usr/bin/install -d -m 700 -o ciuser "$work/job"
 /bin/mkdir "$work/logs"
 [[ $(/usr/bin/stat -f %Su "$developer/usr/bin/xcodebuild") == root ]]
@@ -33,11 +32,13 @@ as_ciuser() {
 }
 
 stage() {
-  local name=$1
+  local name=$1 code=0
   shift
-  if ! as_ciuser "$@" >"$work/logs/$name.log" 2>&1; then
+  as_ciuser "$@" >"$work/logs/$name.log" 2>&1 || code=$?
+  if (( code != 0 )); then
+    printf '%s\n' "$name" >"$work/failed-stage"
     printf 'Guest stage failed: %s\n' "$name" >&2
-    exit 1
+    exit "$code"
   fi
 }
 
@@ -76,6 +77,3 @@ stage ghosttytests /usr/bin/xcodebuild "${xcode[@]}" -configuration Debug \
   -destination 'platform=macOS,arch=arm64' "SYMROOT=$PWD/macos/build" \
   -parallel-testing-enabled NO -only-testing:GhosttyTests -resultBundlePath "$result" test
 stage summary /usr/bin/xcrun xcresulttool get test-results summary --path "$result" --format json
-
-printf 'PANEJET_CI_RESULT %s\n' "$sha"
-/bin/cat "$work/logs/summary.log"
