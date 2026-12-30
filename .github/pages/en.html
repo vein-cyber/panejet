@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#f8faf9" />
+    <meta name="description" content="PaneJet is a native macOS terminal with vertical tabs, a local and SSH file sidebar, and searchable native settings." />
+    <title>PaneJet · Native macOS Terminal</title>
+    <link rel="icon" href="panejet.png" type="image/png" />
+    <link rel="alternate" hreflang="zh-CN" href="https://vein-cyber.github.io/panejet/index.html" />
+    <link rel="alternate" hreflang="en" href="https://vein-cyber.github.io/panejet/en.html" />
+    <link rel="alternate" hreflang="x-default" href="https://vein-cyber.github.io/panejet/" />
+    <link rel="stylesheet" href="style.css" />
+    <script src="language.js" defer></script>
+  </head>
+  <body>
+    <header class="site-header wrap">
+      <a class="brand" href="en.html">
+        <img src="panejet.png" width="34" height="34" alt="" />
+        PaneJet
+      </a>
+      <div class="header-links">
+        <nav aria-label="Project links">
+          <a href="https://github.com/vein-cyber/panejet/releases">Release notes</a>
+          <a href="https://github.com/vein-cyber/panejet">GitHub <span aria-hidden="true">↗</span></a>
+        </nav>
+        <nav class="language-picker" aria-label="Site language">
+          <a href="index.html" lang="zh-CN" hreflang="zh-CN">中文</a>
+          <a href="en.html" lang="en" hreflang="en" aria-current="page">English</a>
+        </nav>
+      </div>
+    </header>
+
+    <main class="wrap">
+      <section class="hero" aria-labelledby="headline">
+        <div class="intro">
+          <img class="app-icon" src="panejet.png" width="84" height="84" alt="" />
+          <h1 id="headline">Your whole workspace in one window.</h1>
+          <p class="tagline">A native terminal for macOS. Run commands in split panes and manage local and SSH files in the same window.</p>
+          <div class="actions">
+            <a class="download" href="https://github.com/vein-cyber/panejet/releases/latest"><span aria-hidden="true">↓</span> Download for macOS (Universal)</a>
+            <a class="install-link" href="https://github.com/vein-cyber/panejet#download-and-install">Installation guide <span aria-hidden="true">↗</span></a>
+          </div>
+          <p class="compatibility">v0.11.0-cn.8 · macOS 13+ · Apple Silicon and Intel</p>
+        </div>
+
+        <section class="demo" aria-label="Interface preview">
+          <div class="demo-inner">
+            <input class="demo-choice" type="radio" name="demo" id="show-terminal" checked />
+            <input class="demo-choice" type="radio" name="demo" id="show-settings" />
+            <div class="demo-switch">
+              <label for="show-terminal">Terminal workspace</label>
+              <label for="show-settings">Native settings</label>
+            </div>
+
+            <figure class="preview terminal-preview">
+              <img class="app-shot" src="media/workspace.png" width="1600" height="822"
+                alt="PaneJet terminal window with tabs on the left, split panes running Git and tests in the center, and project files on the right." />
+              <figcaption>Vertical tabs on the left, split terminal panes in the middle, and the file sidebar on the right</figcaption>
+            </figure>
+
+            <figure class="preview settings-preview">
+              <img class="app-shot" src="media/settings.png" width="1440" height="1014"
+                alt="PaneJet settings in Simplified Chinese, with categories on the left and theme choices and a color preview on the right." />
+              <figcaption>Theme and appearance preview in native settings (Simplified Chinese)</figcaption>
+            </figure>
+          </div>
+        </section>
+      </section>
+
+      <section class="features" aria-label="Features">
+        <article>
+          <div class="feature-media">
+            <video controls muted playsinline preload="metadata" poster="media/tabs.png" aria-label="Switching between the top tab bar and vertical tabs on the left">
+              <source src="media/tabs.mp4" type="video/mp4" />
+            </video>
+          </div>
+          <h2>Tabs at the top or on the left</h2>
+          <p>Switch between the top tab bar and a vertical list on the left. Rename tabs in place and use split panes to run terminals side by side.</p>
+        </article>
+        <article>
+          <div class="feature-media">
+            <video controls muted playsinline preload="metadata" poster="media/sidebar.png" aria-label="Dragging the divider to resize the file sidebar on the right">
+              <source src="media/sidebar.mp4" type="video/mp4" />
+            </video>
+          </div>
+          <h2>Drag and drop local and SSH files</h2>
+          <p>The file sidebar can follow the terminal’s working directory. Drag and drop a single file between Finder and the local or SSH file list to copy it. Create empty files or folders, rename or delete items, open folders, and preview files. When you drop a file from the list into the terminal, focus returns to the pane that received it.</p>
+        </article>
+        <article>
+          <div class="feature-media">
+            <video controls muted playsinline preload="metadata" poster="media/appearance.png" aria-label="Switching themes and previewing colors in native settings shown in Simplified Chinese">
+              <source src="media/appearance.mp4" type="video/mp4" />
+            </video>
+          </div>
+          <h2>Common settings close at hand</h2>
+          <p>Native settings are grouped by category and show common options by default. Search for advanced settings and expand the matching results as needed. Menus and settings are available in Simplified Chinese.</p>
+        </article>
+      </section>
+    </main>
+
+    <footer class="site-footer wrap">
+      <a class="brand" href="en.html">PaneJet</a>
+      <p>Based on <a href="https://github.com/ghostty-org/ghostty">Ghostty</a> · <a href="https://github.com/vein-cyber/panejet/blob/main/LICENSE">MIT License</a></p>
+    </footer>
+  </body>
+</html>

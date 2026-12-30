@@ -7,25 +7,35 @@
     <meta name="description" content="PaneJet 是原生 macOS 终端，支持垂直标签页、本地与 SSH 文件侧栏，以及可搜索的原生设置。" />
     <title>PaneJet · 原生 macOS 终端</title>
     <link rel="icon" href="panejet.png" type="image/png" />
+    <link rel="alternate" hreflang="zh-CN" href="https://vein-cyber.github.io/panejet/index.html" />
+    <link rel="alternate" hreflang="en" href="https://vein-cyber.github.io/panejet/en.html" />
+    <link rel="alternate" hreflang="x-default" href="https://vein-cyber.github.io/panejet/" />
     <link rel="stylesheet" href="style.css" />
+    <script src="language.js" defer></script>
   </head>
   <body>
     <header class="site-header wrap">
-      <a class="brand" href="./">
+      <a class="brand" href="index.html">
         <img src="panejet.png" width="34" height="34" alt="" />
         PaneJet
       </a>
-      <nav aria-label="项目链接">
-        <a href="https://github.com/vein-cyber/panejet/releases">更新记录</a>
-        <a href="https://github.com/vein-cyber/panejet">GitHub <span aria-hidden="true">↗</span></a>
-      </nav>
+      <div class="header-links">
+        <nav aria-label="项目链接">
+          <a href="https://github.com/vein-cyber/panejet/releases">更新记录</a>
+          <a href="https://github.com/vein-cyber/panejet">GitHub <span aria-hidden="true">↗</span></a>
+        </nav>
+        <nav class="language-picker" aria-label="网站语言">
+          <a href="index.html" lang="zh-CN" hreflang="zh-CN" aria-current="page">中文</a>
+          <a href="en.html" lang="en" hreflang="en">English</a>
+        </nav>
+      </div>
     </header>
 
     <main class="wrap">
       <section class="hero" aria-labelledby="headline">
         <div class="intro">
           <img class="app-icon" src="panejet.png" width="84" height="84" alt="" />
-          <h1 id="headline">一个窗口，<br />整个工作区。</h1>
+          <h1 id="headline">一个窗口，<wbr />整个工作区。</h1>
           <p class="tagline">为 macOS 打造的原生终端。分屏运行命令，在同一窗口管理本地与 SSH 文件。</p>
           <div class="actions">
             <a class="download" href="https://github.com/vein-cyber/panejet/releases/latest"><span aria-hidden="true">↓</span> 下载 macOS 通用版</a>
@@ -90,7 +100,7 @@
     </main>
 
     <footer class="site-footer wrap">
-      <a class="brand" href="./">PaneJet</a>
+      <a class="brand" href="index.html">PaneJet</a>
       <p>基于 <a href="https://github.com/ghostty-org/ghostty">Ghostty</a> 开发 · <a href="https://github.com/vein-cyber/panejet/blob/main/LICENSE">MIT 许可证</a></p>
     </footer>
   </body>
