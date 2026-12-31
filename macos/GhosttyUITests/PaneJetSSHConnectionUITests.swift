@@ -406,6 +406,94 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
     }
 
     @MainActor
+    func testExternalEditSendsOnlyOnRequestAndRecoversAfterRestart() throws {
+        guard let path = ProcessInfo.processInfo.environment["PANEJET_SSH_EDIT_FIXTURE"] else {
+            throw XCTSkip("Run with a dedicated OpenSSH loopback fixture.")
+        }
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: String])
+        let config = try XCTUnwrap(fixture["config"])
+        let folder = try XCTUnwrap(fixture["directory"])
+        let home = try XCTUnwrap(fixture["localHome"])
+        let name = "remote-edit.txt"
+        let original = URL(fileURLWithPath: folder).appendingPathComponent(name)
+        let output = URL(fileURLWithPath: folder).appendingPathComponent("remote-edit-edited.txt")
+        try updateConfig("""
+        command = /bin/zsh
+        shell-integration = zsh
+        window-save-state = never
+        confirm-close-surface = false
+        """)
+        let app = try ghosttyApplication(defaultsSuite: "PaneJet.RemoteEdit.UITests." + UUID().uuidString)
+        let profile: [String: Any] = [
+            "id": "config:fixture-edit", "isDiscovered": true, "host": "fixture-edit",
+            "name": "Fixture Editor", "port": "", "username": "", "directory": folder,
+            "color": 0, "favorite": true, "authentication": "system",
+        ]
+        let profiles = try JSONSerialization.data(withJSONObject: [profile])
+        app.launchArguments += ["-AppleLanguages", "(en)", "-fileBrowser.defaultVisible", "YES"]
+        app.launchEnvironment["CFFIXED_USER_HOME"] = home
+        app.launchEnvironment["PANEJET_UI_TEST_SSH_CONFIG"] = config
+        app.launchEnvironment["PANEJET_UI_TEST_SSH_PROFILES"] = try XCTUnwrap(String(bytes: profiles, encoding: .utf8))
+        app.launch()
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        openConnections(window)
+        let connection = window.descendants(matching: .any)["sshConnection-config:fixture-edit"].firstMatch
+        XCTAssertTrue(connection.waitForExistence(timeout: 8))
+        connection.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).doubleClick()
+        assertPath(folder, app: app)
+        let row = fileRow(name, in: app.windows.firstMatch)
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.rightClick()
+        let edit = app.menuItems["Edit local copy"].firstMatch
+        XCTAssertTrue(edit.waitForExistence(timeout: 5))
+        edit.click()
+
+        let editor = XCUIApplication(bundleIdentifier: "com.apple.TextEdit")
+        let document = editor.windows[name].firstMatch
+        XCTAssertTrue(document.waitForExistence(timeout: 10))
+        let text = document.textViews.firstMatch
+        XCTAssertTrue(text.waitForExistence(timeout: 5))
+        text.click()
+        text.typeKey("a", modifierFlags: .command)
+        text.typeText("changed locally")
+        text.typeKey("s", modifierFlags: .command)
+        XCTAssertEqual(try Data(contentsOf: original), Data("original".utf8))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+
+        app.activate()
+        let copies = app.windows.firstMatch.buttons["fileBrowserEditCopies"].firstMatch
+        XCTAssertTrue(copies.waitForExistence(timeout: 5))
+        copies.click()
+        let send = app.buttons["fileBrowserSendRemoteCopy"].firstMatch
+        XCTAssertTrue(send.waitForExistence(timeout: 8))
+        capture(app.windows.firstMatch, name: "manual-remote-edit")
+        send.click()
+        let written = NSPredicate { _, _ in (try? Data(contentsOf: output)) == Data("changed locally".utf8) }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: written, object: nil)], timeout: 12), .completed)
+        XCTAssertEqual(try Data(contentsOf: original), Data("original".utf8))
+        XCTAssertTrue(app.staticTexts["Your saved edits were sent."].firstMatch.waitForExistence(timeout: 8))
+
+        editor.activate()
+        text.click()
+        text.typeKey("a", modifierFlags: .command)
+        text.typeText("unsent after restart")
+        text.typeKey("s", modifierFlags: .command)
+        app.terminate()
+        app.launch()
+        let recovered = app.windows.firstMatch.buttons["fileBrowserEditCopies"].firstMatch
+        XCTAssertTrue(recovered.waitForExistence(timeout: 8))
+        recovered.click()
+        XCTAssertTrue(app.staticTexts["The original SSH connection ended. You can export this copy."].firstMatch
+            .waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Export local copy…"].firstMatch.exists)
+        XCTAssertFalse(app.buttons["fileBrowserSendRemoteCopy"].firstMatch.exists)
+        XCTAssertEqual(try Data(contentsOf: output), Data("changed locally".utf8))
+        capture(app.windows.firstMatch, name: "recovered-remote-edit")
+    }
+
+    @MainActor
     func testFinderCopiesBothWaysWithLocalAndSSHFiles() throws {
         guard ProcessInfo.processInfo.environment["PANEJET_FINDER_TESTS"] == "1" else {
             throw XCTSkip("Enable Finder tests in a dedicated graphical login.")

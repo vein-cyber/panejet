@@ -50,3 +50,29 @@ For terminal-drop timing checks, write `{"path": "<absolute synthetic file>",
 "seconds": 0.8}` to the `delayLstat` path from the fixture JSON. The next
 matching SFTP LSTAT consumes it and records start and finish times in
 `lstatTiming`. Arm it after the file is already visible in the browser.
+
+## Remote edit regression with real OpenSSH
+
+In a disposable offline PaneJet macOS CI clone with the graphical `ciuser`
+login, run the real OpenSSH fixture as the guest administrator:
+
+```sh
+python3 macos/ui-test-fixtures/ssh_edit_loopback.py --disposable-ci-guest
+```
+
+The fixture generates dedicated keys and binds only a random IPv4 loopback
+port. It runs the system SFTP subsystem and leaves Remote Login and the
+account's SSH config alone. Use the fixture path it prints. In the guest's
+graphical login, run this from the checkout root:
+
+```sh
+TEST_RUNNER_PANEJET_SSH_EDIT_FIXTURE=/Users/ciuser/.panejet-edit-client-EXAMPLE/fixture.json \
+  panejet-ui-test \
+  -only-testing:GhosttyUITests/PaneJetSSHConnectionUITests/testExternalEditSendsOnlyOnRequestAndRecoversAfterRestart
+```
+
+The same variable enables the real loopback case in `RemoteFileEditingTests`
+when running the `GhosttyTests` target through Xcode. The other cases use the
+system SFTP subsystem directly and inject response loss after write, close,
+and publish. Stop the fixture after the run. Start a fresh fixture when
+rerunning the UI case so its destination and recovery directory are empty.

@@ -24,6 +24,9 @@ struct FileBrowserView: View {
     @State private var removing: FileBrowserModel.Item?
     @State private var showsRemoteIntegration = false
     @State private var showsManualFallback = false
+    @State private var showsEdits = false
+    @State private var selectedEdit: UUID?
+    @State private var remoteCopyName = ""
     @AppStorage(FileBrowserPreferences.showsHiddenKey) private var showsHidden = false
 
     init(
@@ -65,6 +68,12 @@ struct FileBrowserView: View {
             }
         }
         .onAppear { model.showsHidden = showsHidden; model.refresh() }
+        .task {
+            while !Task.isCancelled {
+                await model.refreshEdits()
+                do { try await Task.sleep(for: .seconds(2)) } catch { break }
+            }
+        }
         .onChange(of: showsHidden) { model.showsHidden = $0 }
         .onChange(of: model.isEditingPath) { pathFocused = $0 }
         .onChange(of: pathFocused) { if !$0, model.isEditingPath { model.cancelEditingPath() } }
@@ -72,9 +81,10 @@ struct FileBrowserView: View {
             get: { nameAction != nil }, set: { if !$0 { nameAction = nil } })
         ) { if let nameAction { nameForm(nameAction) } }
         .sheet(isPresented: $showsRemoteIntegration) { remoteIntegrationForm }
+        .sheet(isPresented: $showsEdits) { editCopiesSheet }
         .sheet(item: $model.preview) { preview in previewSheet(preview) }
         .alert("File operation failed", isPresented: Binding(
-            get: { model.error != nil }, set: { if !$0 { model.error = nil } })
+            get: { !showsEdits && model.error != nil }, set: { if !$0, !showsEdits { model.error = nil } })
         ) {
             Button("OK") { model.error = nil }
         } message: { Text(verbatim: model.error ?? "") }
@@ -104,6 +114,11 @@ struct FileBrowserView: View {
                     .font(.system(size: 13, weight: .regular))
                     .foregroundStyle(appearance?.text ?? Color(nsColor: .labelColor))
                 Spacer(minLength: 0)
+                if let copy = model.editCopy(for: file), copy.dirty {
+                    Image(systemName: "square.and.arrow.up")
+                        .foregroundStyle(.secondary).help("Edits ready to send")
+                        .accessibilityLabel("Edits ready to send")
+                }
                 if let size = file.displayedSize {
                     Text(verbatim: size)
                         .font(.system(size: 11, weight: .regular)).foregroundStyle(appearance?.secondaryText ?? Color(nsColor: .secondaryLabelColor))
@@ -209,6 +224,14 @@ struct FileBrowserView: View {
             .accessibilityLabel(hiddenFilesAction)
             .accessibilityAddTraits(showsHidden ? .isSelected : [])
             .accessibilityIdentifier("fileBrowserHiddenFiles")
+            if !model.editCopies.isEmpty {
+                Button {
+                    selectEdit(model.editCopies.first)
+                    showsEdits = true
+                } label: { Image(systemName: "pencil.and.list.clipboard") }
+                    .help("Edit copies").accessibilityLabel("Edit copies")
+                    .accessibilityIdentifier("fileBrowserEditCopies")
+            }
             // Hidden-titlebar and quick terminals have no window action to close the pane.
             if let closeWithoutTitlebar {
                 Button(action: closeWithoutTitlebar) { Image(systemName: "sidebar.right") }
@@ -256,10 +279,110 @@ struct FileBrowserView: View {
         } else if file.kind == .file || file.kind == .symbolicLink {
             Button("Download file") { download(file) }
         }
+        if model.remoteHost != nil, file.kind == .file, RemoteEditContent.accepts(file) {
+            if let copy = model.editCopy(for: file) {
+                Button("Manage edit copy") { selectEdit(copy); showsEdits = true }
+            } else {
+                Button("Edit local copy") { model.startEdit(file) }
+            }
+        }
         Divider()
         Button("Rename") { startRenaming(file) }
         Button(LocalizedStringKey(model.remoteHost == nil ? "Move to Trash" : "Delete item")) {
             removing = model.captureItem(file)
+        }
+    }
+
+    private func selectEdit(_ copy: RemoteEditCopy?) {
+        selectedEdit = copy?.id
+        remoteCopyName = copy.map(model.suggestedEditName) ?? ""
+    }
+
+    private var editCopiesSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Edit copies").font(.headline)
+            List(selection: $selectedEdit) {
+                ForEach(model.editCopies) { copy in
+                    VStack(alignment: .leading) {
+                        Text(verbatim: copy.record.originalName)
+                        Text(verbatim: copy.record.host + ":" + copy.record.path)
+                            .font(.caption).foregroundStyle(.secondary).truncationMode(.middle).lineLimit(1)
+                    }.tag(copy.id)
+                }
+            }.frame(minHeight: 120)
+            .onChange(of: selectedEdit) { id in
+                remoteCopyName = model.editCopies.first { $0.id == id }.map(model.suggestedEditName) ?? ""
+            }
+            if let copy = model.editCopies.first(where: { $0.id == selectedEdit }) {
+                editCopyActions(copy)
+            }
+            HStack {
+                if model.busy {
+                    ProgressView().controlSize(.small)
+                    Button("Cancel operation") { model.cancelOperation() }
+                }
+                Spacer()
+                Button("Close") { showsEdits = false }.keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(20).frame(width: 560, height: 375)
+        .alert("File operation failed", isPresented: Binding(
+            get: { showsEdits && model.error != nil }, set: { if !$0 { model.error = nil } })
+        ) {
+            Button("OK") { model.error = nil }
+        } message: { Text(verbatim: model.error ?? "") }
+    }
+
+    private func editCopyActions(_ copy: RemoteEditCopy) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let attempt = copy.record.attempt {
+                Text(copy.record.cleanupOnly ? "Remote copy verified. Check for the temporary file." : "Remote result unconfirmed. Check these names in the original folder.")
+                Text(verbatim: attempt.name + "\n" + attempt.stagingName)
+                    .font(.caption.monospaced()).textSelection(.enabled)
+                if !copy.record.cleanupOnly && model.editConnectionIsCurrent(copy) {
+                    Button("Check remote result") { model.confirmEditResult(copy) }
+                }
+            } else if !model.editConnectionIsCurrent(copy) {
+                Text("The original SSH connection ended. You can export this copy.")
+            } else if copy.digest == nil {
+                Text("Check that the editor has saved a readable local copy.")
+            } else if copy.dirty {
+                Text("Send your edits as a new file in the original remote folder.")
+                HStack {
+                    TextField("New remote name", text: $remoteCopyName)
+                    Button("Send remote copy") { model.publishEdit(copy, name: remoteCopyName) }
+                        .disabled(remoteCopyName.isEmpty)
+                        .accessibilityIdentifier("fileBrowserSendRemoteCopy")
+                }
+            } else {
+                Text(copy.record.returnedDigest == nil ? "Save changes in your editor to prepare them for sending." : "Your saved edits were sent.")
+            }
+            HStack {
+                Button("Open in TextEdit") { model.openEdit(copy.id) }
+                Button("Choose editor…") { chooseEditor(copy) }
+                Button("Export local copy…") { exportEdit(copy) }
+                Spacer()
+                Button("Move copy to Trash") { model.closeEdit(copy) }.disabled(!model.canCloseEdit(copy))
+            }
+        }
+        .disabled(model.busy)
+    }
+
+    private func chooseEditor(_ copy: RemoteEditCopy) {
+        let panel = NSOpenPanel()
+        panel.directoryURL = URL(fileURLWithPath: "/Applications", isDirectory: true)
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.begin { result in
+            if result == .OK, let url = panel.url { model.openEdit(copy.id, application: url) }
+        }
+    }
+
+    private func exportEdit(_ copy: RemoteEditCopy) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = copy.record.localName
+        panel.canCreateDirectories = true
+        panel.begin { result in
+            if result == .OK, let url = panel.url { model.exportEdit(copy.id, to: url) }
         }
     }
 

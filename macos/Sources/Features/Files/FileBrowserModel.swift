@@ -50,6 +50,9 @@ final class FileBrowserModel: ObservableObject {
     }
     @Published private(set) var interruptedUploads: [InterruptedUpload] = []
     @Published var preview: Preview?
+    @Published private(set) var editCopies: [RemoteEditCopy] = []
+    private let edits = RemoteEditStore.shared
+    private var exportedEdits: [UUID: Data] = [:]
     @Published var showsHidden = false {
         didSet { reconcileSelection() }
     }
@@ -346,6 +349,146 @@ final class FileBrowserModel: ObservableObject {
             if let remote { data = try await remote.preview(target.path) } else { data = try await self.local.preview(target.path) }
             try Task.checkCancellation()
             self.preview = Preview(name: file.name, text: BrowserPath.preview(data), truncated: target.size > UInt64(data.count))
+        }
+    }
+
+    func refreshEdits() async {
+        if let copies = try? await edits.copies(), copies != editCopies { editCopies = copies }
+    }
+
+    func editCopy(for file: BrowserFile) -> RemoteEditCopy? {
+        editCopies.first {
+            $0.record.connectionID == remote?.editConnectionID && $0.record.path.utf8.elementsEqual(file.path.utf8)
+        }
+    }
+
+    func startEdit(_ file: BrowserFile) {
+        if let copy = editCopy(for: file) { openEdit(copy.id); return }
+        guard let item = captureItem(file), let client = item.target.remote else { return }
+        guard let connectionID = client.editConnectionID else {
+            error = RemoteEditError.connection.localizedDescription
+            return
+        }
+        guard RemoteEditContent.accepts(file) else {
+            error = RemoteEditError.unsupportedFile.localizedDescription
+            return
+        }
+        let host = remoteHost ?? ""
+        execute(transfer: client) {
+            try await client.verifyDirectory(item.target.path, expected: item.target.remoteDirectory)
+            try await client.verifyEntry(item.file)
+            let source = try await client.editSource(file.path)
+            // SFTP timestamps have only second resolution. Compare complete reads.
+            guard try await client.editSource(file.path).version == source.version else { throw RemoteEditError.remoteChanged }
+            try Task.checkCancellation()
+            let record = try await self.edits.create(
+                host: host, path: file.path, connectionID: connectionID,
+                surfaceID: item.target.surfaceID, version: source.version, bytes: source.bytes)
+            await self.refreshEdits()
+            try Task.checkCancellation()
+            try await self.launchEditor(record.id, application: nil)
+        }
+    }
+
+    private func launchEditor(_ id: UUID, application: URL?) async throws {
+        let url = try await edits.editorURL(id)
+        try Task.checkCancellation()
+        let workspace = NSWorkspace.shared
+        guard let editor = application ?? workspace.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") else {
+            throw RemoteEditError.unsupportedFile
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.addsToRecentItems = false
+        _ = try await workspace.open([url], withApplicationAt: editor, configuration: configuration)
+    }
+
+    func openEdit(_ id: UUID, application: URL? = nil) {
+        execute { try await self.launchEditor(id, application: application) }
+    }
+
+    func editConnectionIsCurrent(_ copy: RemoteEditCopy) -> Bool {
+        !connectionFailed && remote?.editConnectionID == copy.record.connectionID && surfaceID == copy.record.surfaceID
+    }
+
+    func suggestedEditName(_ copy: RemoteEditCopy) -> String {
+        let name = copy.record.localName as NSString
+        return name.deletingPathExtension + "-edited." + name.pathExtension
+    }
+
+    func publishEdit(_ copy: RemoteEditCopy, name: String) {
+        do {
+            try BrowserPath.validateName(name)
+            let suffix = (name as NSString).pathExtension.lowercased()
+            guard name != copy.record.originalName, RemoteEditContent.suffixes.contains(suffix) else {
+                throw RemoteEditError.unsupportedFile
+            }
+            guard editConnectionIsCurrent(copy), let client = remote else { throw RemoteEditError.connection }
+            guard copy.record.attempt == nil else { throw RemoteEditError.unconfirmed }
+            let target = captureTarget()
+            execute(transfer: client) {
+                let bytes = try await self.edits.snapshot(copy.id)
+                let digest = RemoteEditContent.digest(bytes)
+                guard digest != (copy.record.returnedDigest ?? copy.record.version.digest) else { return }
+                let attempt = RemoteEditAttempt(name: name, token: UUID(), digest: digest)
+                var record = copy.record
+                record.attempt = attempt
+                try Task.checkCancellation()
+                try await self.edits.update(record)
+                let cleaned: Bool
+                do {
+                    cleaned = try await client.publishEdit(record, bytes: bytes, attempt: attempt)
+                } catch {
+                    if case RemoteEditError.unconfirmed = error {
+                        // Keep the intent. Neither a restart nor a new connection may retry it.
+                    } else {
+                        record.attempt = nil
+                        try await self.edits.update(record)
+                    }
+                    await self.refreshEdits()
+                    throw error
+                }
+                record.returnedDigest = digest
+                record.attempt = cleaned ? nil : attempt
+                record.cleanupOnly = !cleaned
+                try await self.edits.update(record)
+                await self.refreshEdits()
+                if let target, target.path == BrowserPath.parent(record.path) { try await self.reload(target) }
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func confirmEditResult(_ copy: RemoteEditCopy) {
+        guard editConnectionIsCurrent(copy), let client = remote, let attempt = copy.record.attempt else { return }
+        execute(transfer: client) {
+            var record = copy.record
+            if try await client.confirmEditResult(record, attempt: attempt) {
+                record.returnedDigest = attempt.digest
+                record.cleanupOnly = true
+                // Keep the recorded names so the user can inspect any residual.
+                try await self.edits.update(record)
+                await self.refreshEdits()
+            } else { throw RemoteEditError.unconfirmed }
+        }
+    }
+
+    func exportEdit(_ id: UUID, to url: URL) {
+        execute {
+            self.exportedEdits[id] = try await self.edits.export(id, to: url)
+            await self.refreshEdits()
+        }
+    }
+
+    func canCloseEdit(_ copy: RemoteEditCopy) -> Bool {
+        guard let digest = copy.digest else { return exportedEdits[copy.id] != nil }
+        return !copy.dirty || exportedEdits[copy.id] == digest
+    }
+
+    func closeEdit(_ copy: RemoteEditCopy) {
+        guard canCloseEdit(copy), let digest = copy.digest ?? exportedEdits[copy.id] else { return }
+        execute {
+            try await self.edits.close(copy.id, matching: digest, recordedAttempt: copy.record.attempt)
+            self.exportedEdits[copy.id] = nil
+            await self.refreshEdits()
         }
     }
 

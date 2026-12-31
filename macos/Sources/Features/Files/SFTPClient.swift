@@ -4,13 +4,20 @@ import Foundation
 /// browser's SSH process, not the terminal or a user's shared SSH control master.
 actor SFTPClient {
     nonisolated let transport: SFTPTransport
+    nonisolated let editConnectionID: UUID?
     private var sequence: UInt32 = 0
+    private var extensions: [String: String] = [:]
 
     init(connection: SSHFileConnection) throws {
-        transport = try SFTPTransport(arguments: connection.arguments())
+        let mux = connection.managedSFTPArguments()
+        transport = try SFTPTransport(arguments: mux ?? connection.arguments())
+        editConnectionID = mux != nil && connection.allowsRemoteEditing ? UUID() : nil
     }
 
-    init(transport: SFTPTransport) { self.transport = transport }
+    init(transport: SFTPTransport, editConnectionID: UUID? = nil) {
+        self.transport = transport
+        self.editConnectionID = editConnectionID
+    }
 
     nonisolated func cancel() { transport.cancel() }
 
@@ -22,6 +29,15 @@ actor SFTPClient {
         guard response.data.first == 2 else { throw FileBrowserError.protocolError }
         response.offset = 1
         guard try response.uint32() == 3 else { throw FileBrowserError.protocolError }
+        extensions.removeAll()
+        while response.offset < response.data.count {
+            let name = try response.string()
+            let value = try response.bytes()
+            if name == "hardlink@openssh.com" || name == "fsync@openssh.com" {
+                guard extensions[name] == nil else { throw FileBrowserError.protocolError }
+                extensions[name] = String(bytes: value, encoding: .utf8) ?? ""
+            }
+        }
         return try realpath(".")
     }
 
@@ -250,6 +266,195 @@ actor SFTPClient {
             }
             throw error
         }
+    }
+
+    func editSource(_ path: String) throws -> (version: RemoteEditVersion, bytes: Data) {
+        let parent = BrowserPath.parent(path)
+        let directory = try verifyDirectory(parent)
+        guard try realpath(path).utf8.elementsEqual(path.utf8),
+              let entry = try attributes(path), RemoteEditContent.accepts(entry) else {
+            throw RemoteEditError.unsupportedFile
+        }
+        let bytes = try readEditFile(entry)
+        try verifyDirectory(parent, expected: directory)
+        try RemoteEditContent.validate(bytes)
+        return (RemoteEditVersion(entry: entry, directory: directory, bytes: bytes), bytes)
+    }
+
+    /// SFTP v3 has no compare-and-swap. Publish a new name with link(2)
+    /// semantics so even a destination created during the final request survives.
+    func publishEdit(
+        _ edit: RemoteEditRecord, bytes: Data, attempt: RemoteEditAttempt
+    ) throws -> Bool {
+        guard edit.connectionID == editConnectionID, editConnectionID != nil else {
+            throw RemoteEditError.connection
+        }
+        guard extensions["hardlink@openssh.com"] == "1" else { throw RemoteEditError.directory }
+        let parent = BrowserPath.parent(edit.path)
+        let directory = try verifyEditDirectory(parent, version: edit.version)
+        try verifyEditSource(edit)
+        try BrowserPath.validateName(attempt.name)
+        try RemoteEditContent.validate(bytes)
+        guard attempt.name != edit.originalName, attempt.digest == RemoteEditContent.digest(bytes) else {
+            throw RemoteEditError.unstableCopy
+        }
+        let destination = BrowserPath.join(parent, attempt.name)
+        let staging = BrowserPath.join(parent, attempt.stagingName)
+        guard try attributes(destination) == nil else { throw FileBrowserError.nameConflict }
+        try verifyDirectory(parent, expected: directory)
+        try Task.checkCancellation()
+
+        let file: Data
+        do {
+            file = try handle(3) {
+                $0.putString(staging)
+                $0.put(1 | 2 | 8 | 32) // READ | WRITE | CREAT | EXCL
+                $0.put(4)
+                $0.put(0o600)
+            }
+        } catch FileBrowserError.server(let message) {
+            throw FileBrowserError.server(message)
+        } catch {
+            throw RemoteEditError.unconfirmed
+        }
+
+        var closed = false
+        var stagingDirectory: BrowserFile?
+        var commitSent = false
+        defer { if !closed { try? close(file) } }
+        do {
+            let created = try verifyEditDirectory(parent, version: edit.version)
+            let initial = try handleAttributes(file, at: staging)
+            try verifyStaging(staging, expected: initial)
+            guard initial.permissions == 0o100600, initial.ownership == created.ownership, initial.size == 0 else {
+                throw RemoteEditError.unconfirmed
+            }
+            stagingDirectory = created
+            for offset in stride(from: 0, to: bytes.count, by: 32_768) {
+                try Task.checkCancellation()
+                let chunk = bytes.subdata(in: offset..<min(offset + 32_768, bytes.count))
+                try status(request(6) { $0.putBytes(file); $0.put64(UInt64(offset)); $0.putBytes(chunk) })
+            }
+            let staged = try handleAttributes(file, at: staging)
+            guard staged.permissions == 0o100600, staged.ownership == created.ownership,
+                  staged.size == bytes.count, try readEditBytes(file) == bytes else {
+                throw RemoteEditError.directory
+            }
+            if extensions["fsync@openssh.com"] == "1" {
+                try status(request(200) { $0.putString("fsync@openssh.com"); $0.putBytes(file) })
+            }
+            try close(file)
+            closed = true
+            try verifyEditSource(edit)
+            try verifyDirectory(parent, expected: created)
+            try verifyStaging(staging, expected: staged)
+            guard try attributes(destination) == nil else { throw FileBrowserError.nameConflict }
+            try Task.checkCancellation()
+            commitSent = true
+            do {
+                try status(request(200) {
+                    $0.putString("hardlink@openssh.com")
+                    $0.putString(staging)
+                    $0.putString(destination)
+                })
+            } catch FileBrowserError.server(let message) {
+                // A status response establishes that the link failed.
+                commitSent = false
+                if try attributes(destination) != nil { throw FileBrowserError.nameConflict }
+                throw FileBrowserError.server(message)
+            }
+            let after = try verifyEditDirectory(parent, version: edit.version)
+            guard let saved = try attributes(destination), saved.kind == .file,
+                  saved.ownership == staged.ownership, saved.permissions == staged.permissions,
+                  try readEditFile(saved) == bytes else { throw RemoteEditError.unconfirmed }
+            // A confirmed destination remains valid if removing its staging link fails.
+            do {
+                try verifyDirectory(parent, expected: after)
+                try verifyStaging(staging, expected: staged)
+                try status(request(13) { $0.putString(staging) })
+                return true
+            } catch { return false }
+        } catch {
+            if commitSent { throw RemoteEditError.unconfirmed }
+            do {
+                guard let stagingDirectory else { throw RemoteEditError.unconfirmed }
+                try verifyDirectory(parent, expected: stagingDirectory)
+                if !closed {
+                    try verifyStaging(staging, expected: handleAttributes(file, at: staging))
+                } else {
+                    guard let staged = try attributes(staging), staged.kind == .file,
+                          staged.ownership == stagingDirectory.ownership, staged.permissions == 0o100600,
+                          try readEditFile(staged) == bytes else { throw RemoteEditError.unconfirmed }
+                }
+                try status(request(13) { $0.putString(staging) })
+            } catch { throw RemoteEditError.unconfirmed }
+            throw error
+        }
+    }
+
+    func confirmEditResult(_ edit: RemoteEditRecord, attempt: RemoteEditAttempt) throws -> Bool {
+        guard edit.connectionID == editConnectionID, editConnectionID != nil else {
+            throw RemoteEditError.connection
+        }
+        try BrowserPath.validateName(attempt.name)
+        let parent = BrowserPath.parent(edit.path)
+        let directory = try verifyEditDirectory(parent, version: edit.version)
+        let path = BrowserPath.join(parent, attempt.name)
+        guard let file = try attributes(path), file.kind == .file, file.ownership == directory.ownership,
+              file.permissions == 0o100600, file.modificationTime != nil else { return false }
+        let bytes = try readEditFile(file)
+        try verifyDirectory(parent, expected: directory)
+        return RemoteEditContent.digest(bytes) == attempt.digest
+    }
+
+    private func verifyEditDirectory(_ path: String, version: RemoteEditVersion) throws -> BrowserFile {
+        let directory = try verifyDirectory(path)
+        guard let owner = directory.ownership, owner == version.directoryOwnership,
+              directory.permissions == version.directoryPermissions, directory.permissions == 0o040700,
+              directory.modificationTime != nil else {
+            throw RemoteEditError.directory
+        }
+        var ancestor = path
+        while true {
+            guard let info = try attributes(ancestor), info.kind == .directory,
+                  let mode = info.permissions, mode & 0o7022 == 0, let identity = info.ownership,
+                  identity >> 32 == 0 || identity >> 32 == owner >> 32 else {
+                throw RemoteEditError.directory
+            }
+            if ancestor == "/" { return directory }
+            ancestor = BrowserPath.parent(ancestor)
+        }
+    }
+
+    private func verifyEditSource(_ edit: RemoteEditRecord) throws {
+        do {
+            let current = try editSource(edit.path)
+            guard current.version == edit.version else { throw RemoteEditError.remoteChanged }
+        } catch RemoteEditError.unsupportedFile {
+            throw RemoteEditError.remoteChanged
+        }
+    }
+
+    private func readEditFile(_ entry: BrowserFile) throws -> Data {
+        let file = try openRegular(entry.path, followsLinks: false)
+        defer { try? close(file) }
+        guard try handleAttributes(file, at: entry.path) == entry else { throw RemoteEditError.remoteChanged }
+        let bytes = try readEditBytes(file)
+        guard bytes.count == entry.size, try handleAttributes(file, at: entry.path) == entry,
+              try attributes(entry.path) == entry, try realpath(entry.path).utf8.elementsEqual(entry.path.utf8) else {
+            throw RemoteEditError.remoteChanged
+        }
+        return bytes
+    }
+
+    private func readEditBytes(_ file: Data) throws -> Data {
+        var bytes = Data()
+        while let chunk = try read(file, offset: UInt64(bytes.count), count: 32_768) {
+            try Task.checkCancellation()
+            guard bytes.count + chunk.count <= RemoteEditContent.limit else { throw RemoteEditError.unsupportedFile }
+            bytes.append(chunk)
+        }
+        return bytes
     }
 
     private func handleAttributes(_ file: Data, at path: String) throws -> BrowserFile {

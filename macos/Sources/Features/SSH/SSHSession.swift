@@ -16,6 +16,9 @@ final class SSHLaunch: Sendable {
 
     var socket: String { directory + "/master" }
     var exitFile: String { directory + "/exit" }
+    var checkedHostFile: String { directory + "/checked-host" }
+
+    var checkedHost: Bool { FileManager.default.fileExists(atPath: checkedHostFile) }
 
     var authenticated: Bool {
         guard let type = try? FileManager.default.attributesOfItem(atPath: socket)[.type] as? FileAttributeType else {
@@ -87,6 +90,7 @@ struct SSHSession: Sendable {
         socket=$2
         host=$3
         remote_command=$4
+        checked_host=${socket%/*}/checked-host
         shift 4
         cleanup() {
             if [ -S "$socket" ]; then
@@ -95,9 +99,24 @@ struct SSHSession: Sendable {
         }
         trap cleanup EXIT
         trap 'exit 255' HUP INT TERM
-        /usr/bin/ssh "$@" -S "$socket" -- "$host"
+        # Only authorize editing if this master enforces known-host or
+        # interactive host verification. Preserve the configured SSH policy
+        # for sessions whose effective policy does not authorize editing.
+        policy=$(/usr/bin/ssh -G "$@" -S "$socket" -- "$host" 2>/dev/null |
+            /usr/bin/awk '$1 == "stricthostkeychecking" {print $2}')
+        case "$policy" in
+            yes|true) policy=yes ;;
+            ask) ;;
+            *) policy= ;;
+        esac
+        if [ -n "$policy" ]; then
+            /usr/bin/ssh -o "StrictHostKeyChecking=$policy" "$@" -S "$socket" -- "$host"
+        else
+            /usr/bin/ssh "$@" -S "$socket" -- "$host"
+        fi
         status=$?
         if [ "$status" -eq 0 ]; then
+            if [ -n "$policy" ]; then : > "$checked_host"; fi
             /usr/bin/ssh -F none -t -oBatchMode=yes -oProxyCommand=/usr/bin/false -S "$socket" -- "$host" "$remote_command"
             status=$?
         fi

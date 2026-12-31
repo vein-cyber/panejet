@@ -1,6 +1,266 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "External editing supports non-executable UTF-8 text files up to 8 MiB.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部编辑支持不超过 8 MiB 的不可执行 UTF-8 文本文件。"
+          }
+        }
+      }
+    },
+    "The original PaneJet SSH connection is unavailable. Export the local copy to keep your edits.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原 PaneJet SSH 连接已不可用。请导出本地副本以保留修改。"
+          }
+        }
+      }
+    },
+    "This server or folder cannot safely create a remote copy. Export the local copy instead.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "当前服务器或文件夹无法安全创建远端副本。请导出本地副本。"
+          }
+        }
+      }
+    },
+    "The original remote file changed. Your edits are still in the local copy.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原远端文件已变化。修改仍保存在本地副本中。"
+          }
+        }
+      }
+    },
+    "The local copy is missing, unsafe, or still being saved. Check the editor and try again.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "本地副本缺失、不安全或仍在保存。请检查编辑器后重试。"
+          }
+        }
+      }
+    },
+    "The edit store is full. Export and close unused copies before starting another edit.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑副本已达上限。请先导出并关闭不再使用的副本。"
+          }
+        }
+      }
+    },
+    "The remote copy or temporary file could not be confirmed. Check the listed names in the original folder. Your local edits are still available.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "无法确认远端副本或临时文件。请在原文件夹核对列出的名称。本地修改仍可找回。"
+          }
+        }
+      }
+    },
+    "Edit copies": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑副本"
+          }
+        }
+      }
+    },
+    "Edits ready to send": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "待回传"
+          }
+        }
+      }
+    },
+    "Manage edit copy": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "管理编辑副本"
+          }
+        }
+      }
+    },
+    "Edit local copy": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "编辑本地副本"
+          }
+        }
+      }
+    },
+    "Cancel operation": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "取消操作"
+          }
+        }
+      }
+    },
+    "Remote copy verified. Check for the temporary file.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "远端副本已核实。请检查是否仍有临时文件。"
+          }
+        }
+      }
+    },
+    "Remote result unconfirmed. Check these names in the original folder.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "远端结果待确认。请在原文件夹核对以下名称。"
+          }
+        }
+      }
+    },
+    "Check remote result": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "核对远端结果"
+          }
+        }
+      }
+    },
+    "The original SSH connection ended. You can export this copy.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "原 SSH 连接已结束。你可以导出此副本。"
+          }
+        }
+      }
+    },
+    "Check that the editor has saved a readable local copy.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "请确认编辑器已保存可读取的本地副本。"
+          }
+        }
+      }
+    },
+    "Send your edits as a new file in the original remote folder.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将修改回传为原远端文件夹中的新文件。"
+          }
+        }
+      }
+    },
+    "New remote name": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "新的远端文件名"
+          }
+        }
+      }
+    },
+    "Send remote copy": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "回传远端副本"
+          }
+        }
+      }
+    },
+    "Save changes in your editor to prepare them for sending.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "在编辑器中保存修改后即可回传。"
+          }
+        }
+      }
+    },
+    "Your saved edits were sent.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "已回传保存的修改。"
+          }
+        }
+      }
+    },
+    "Open in TextEdit": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用文本编辑打开"
+          }
+        }
+      }
+    },
+    "Choose editor…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "选择编辑器…"
+          }
+        }
+      }
+    },
+    "Export local copy…": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "导出本地副本…"
+          }
+        }
+      }
+    },
+    "Move copy to Trash": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "将副本移到废纸篓"
+          }
+        }
+      }
+    },
     "%@ (Pane %lld)": {
       "localizations": {
         "zh-Hans": {

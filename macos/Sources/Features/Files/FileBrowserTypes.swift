@@ -232,6 +232,7 @@ struct SSHFileConnection: Sendable, Equatable {
     var options: [String] = []
     var authentication: SSHAuthentication = .system
     var controlPath: String?
+    var allowsRemoteEditing = false
 
     static func validCredentialPath(_ path: String) -> Bool {
         path.hasPrefix("/") && path.utf8.count <= 4096 && !path.contains("${") &&
@@ -244,6 +245,14 @@ struct SSHFileConnection: Sendable, Equatable {
         "hostname", "user", "port", "identityfile", "certificatefile", "identityagent", "identitiesonly",
         "proxyjump", "hostkeyalias", "userknownhostsfile", "addressfamily", "bindaddress"
     ]
+
+    /// A managed master is already authenticated. If the mux channel cannot
+    /// open, the failing proxy prevents OpenSSH from dialing a fallback host.
+    func managedSFTPArguments() -> [String]? {
+        guard let controlPath else { return nil }
+        return ["-F", "none", "-T", "-a", "-x", "-s", "-oBatchMode=yes",
+                "-oProxyCommand=/usr/bin/false", "-S", controlPath, "--", host, "sftp"]
+    }
 
     func arguments() throws -> [String] {
         // Use a separate, noninteractive SFTP connection with strict host-key checks.
