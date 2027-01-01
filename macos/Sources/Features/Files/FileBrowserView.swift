@@ -475,9 +475,21 @@ struct FileBrowserView: View {
     private func overwriteConfirmation(_ review: FileBrowserModel.OverwriteReview) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Replace remote file?").font(.headline)
-            Text(verbatim: review.copy.record.host + "\n" + review.copy.record.path)
-                .lineLimit(3)
-                .help(Text(verbatim: review.copy.record.path))
+            ScrollView {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(verbatim: review.copy.record.host)
+                        .accessibilityIdentifier("fileBrowserOverwriteHost")
+                    Text(verbatim: review.copy.record.path)
+                        .accessibilityIdentifier("fileBrowserOverwritePath")
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+                .padding(.trailing, 12)
+            }
+            .frame(height: 96)
+            .accessibilityIdentifier("fileBrowserOverwriteIdentity")
+            .id(review.id)
             Text("Replace this file with the saved edit? Use this only for a private file you control. SFTP cannot exclude a concurrent writer or preserve hard links, ACLs, and extended attributes.")
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

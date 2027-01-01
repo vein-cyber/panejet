@@ -345,6 +345,7 @@ actor SFTPClient {
                 $0.put(0o600)
             }
         } catch FileBrowserError.server(let message) {
+            // Only an SFTP status response establishes that staging OPEN was refused.
             throw FileBrowserError.server(message)
         } catch {
             throw RemoteEditError.unconfirmed

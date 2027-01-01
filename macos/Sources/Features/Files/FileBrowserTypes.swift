@@ -46,6 +46,7 @@ enum FileBrowserError: LocalizedError, Equatable {
     case invalidName, invalidHost, protocolError, disconnected, timeout, notRegularFile, tooManyFiles
     case changedLocation, nameConflict, singleFileRequired, transferType, transferInterrupted, uploadCleanupFailed
     case trashRestoreFailed(String)
+    case disconnectedWithDiagnostics(String)
     case server(String)
 
     var errorDescription: String? {
@@ -54,6 +55,8 @@ enum FileBrowserError: LocalizedError, Equatable {
         case .invalidHost: return String(localized: "This terminal's SSH connection cannot be used for file browsing.")
         case .protocolError: return String(localized: "The server returned an invalid SFTP response.")
         case .disconnected: return String(localized: "The terminal file connection is closed. Use Refresh to try again.")
+        case .disconnectedWithDiagnostics(let detail):
+            return FileBrowserError.disconnected.localizedDescription + "\n" + detail
         case .timeout: return String(localized: "The file operation timed out. Use Refresh before trying again.")
         case .notRegularFile: return String(localized: "Only regular files can be previewed or transferred.")
         case .tooManyFiles: return String(localized: "This folder has too many entries to display safely.")

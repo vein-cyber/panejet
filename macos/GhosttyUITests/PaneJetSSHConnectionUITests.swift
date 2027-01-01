@@ -460,10 +460,19 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         let data = try Data(contentsOf: URL(fileURLWithPath: path))
         let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: String])
         let config = try XCTUnwrap(fixture["config"])
-        let folder = try XCTUnwrap(fixture["directory"])
+        let fixtureFolder = try XCTUnwrap(fixture["directory"])
+        let parent = URL(fileURLWithPath: fixtureFolder).appendingPathComponent(
+            String(repeating: "long-confirmation-path-", count: 8))
+        let directory = parent.appendingPathComponent(String(repeating: "unbroken", count: 18))
+        let privateDirectory: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false, attributes: privateDirectory)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: privateDirectory)
+        let folder = directory.path
         let home = try XCTUnwrap(fixture["localHome"])
         let name = "remote-edit.txt"
-        let original = URL(fileURLWithPath: folder).appendingPathComponent(name)
+        let original = directory.appendingPathComponent(name)
+        try Data("original".utf8).write(to: original)
         try updateConfig("""
         command = /bin/zsh
         shell-integration = zsh
@@ -477,7 +486,7 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
             "color": 0, "favorite": true, "authentication": "system",
         ]
         let profiles = try JSONSerialization.data(withJSONObject: [profile])
-        app.launchArguments += ["-AppleLanguages", "(en)", "-fileBrowser.defaultVisible", "YES"]
+        app.launchArguments += ["-AppleLanguages", "(en)", "-fileBrowser.defaultVisible", "YES", "-fileBrowser.width", "224"]
         app.launchEnvironment["CFFIXED_USER_HOME"] = home
         app.launchEnvironment["PANEJET_UI_TEST_SSH_CONFIG"] = config
         app.launchEnvironment["PANEJET_UI_TEST_SSH_PROFILES"] = try XCTUnwrap(String(bytes: profiles, encoding: .utf8))
@@ -507,7 +516,20 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         let confirm = app.windows.firstMatch.buttons["fileBrowserApproveOverwrite"].firstMatch
         XCTAssertTrue(confirm.waitForExistence(timeout: 10))
         XCTAssertEqual(try Data(contentsOf: original), Data("original".utf8))
-        capture(app.windows.firstMatch, name: "confirm-remote-overwrite")
+        let confirmationWindow = app.windows.firstMatch
+        let host = confirmationWindow.staticTexts["fileBrowserOverwriteHost"].firstMatch
+        let remotePath = confirmationWindow.staticTexts["fileBrowserOverwritePath"].firstMatch
+        let identity = confirmationWindow.scrollViews["fileBrowserOverwriteIdentity"].firstMatch
+        XCTAssertEqual(host.label, "fixture-edit")
+        XCTAssertEqual(remotePath.label, original.path)
+        XCTAssertTrue(identity.exists)
+        XCTAssertGreaterThan(remotePath.frame.maxY, identity.frame.maxY)
+        capture(confirmationWindow, name: "confirm-remote-overwrite-top")
+        identity.scroll(byDeltaX: 0, deltaY: -350)
+        let pathEndVisible = NSPredicate { _, _ in remotePath.frame.maxY <= identity.frame.maxY + 1 }
+        expectation(for: pathEndVisible, evaluatedWith: nil)
+        waitForExpectations(timeout: 5)
+        capture(confirmationWindow, name: "confirm-remote-overwrite-bottom")
         confirm.click()
         assertBytes(Data("changed locally".utf8), at: original)
 
@@ -521,6 +543,20 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         XCTAssertTrue(cancel.waitForExistence(timeout: 10))
         cancel.click()
         XCTAssertEqual(try Data(contentsOf: original), Data("changed locally".utf8))
+        editor.activate()
+        text.click()
+        text.typeKey("a", modifierFlags: .command)
+        text.typeText("edited before conflict")
+        text.typeKey("s", modifierFlags: .command)
+        app.activate()
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
+        let competingEdit = Data("changed on server".utf8)
+        try competingEdit.write(to: original)
+        confirm.click()
+        let conflict = app.staticTexts["The original remote file changed. Your edits are still in the local copy."].firstMatch
+        XCTAssertTrue(conflict.waitForExistence(timeout: 10))
+        capture(app.windows.firstMatch, name: "remote-overwrite-conflict")
+        XCTAssertEqual(try Data(contentsOf: original), competingEdit)
         app.terminate()
         app.launch()
         let recovered = app.windows.firstMatch.buttons["fileBrowserEditCopies"].firstMatch
@@ -530,7 +566,7 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
             .waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Export local copy…"].firstMatch.exists)
         XCTAssertFalse(app.buttons["fileBrowserSendRemoteCopy"].firstMatch.exists)
-        XCTAssertEqual(try Data(contentsOf: original), Data("changed locally".utf8))
+        XCTAssertEqual(try Data(contentsOf: original), competingEdit)
         capture(app.windows.firstMatch, name: "recovered-remote-edit")
     }
 

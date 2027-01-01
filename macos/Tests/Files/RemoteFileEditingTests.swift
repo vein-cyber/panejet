@@ -270,6 +270,118 @@ struct RemoteFileEditingTests {
 
     enum InterruptedAt: String, CaseIterable { case write, close, publish, replace }
 
+    private func faultProxy(in directory: URL) throws -> URL {
+        let proxy = directory.appendingPathComponent("protocol-fault.py")
+        try #"""
+        import struct
+        import subprocess
+        import sys
+        import time
+
+        server = subprocess.Popen(["/usr/libexec/sftp-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        fault = sys.argv[1]
+        staged = False
+
+        def frame(stream):
+            length = stream.read(4)
+            if len(length) != 4:
+                return b"", b""
+            return length, stream.read(struct.unpack(">I", length)[0])
+
+        try:
+            while True:
+                length, packet = frame(sys.stdin.buffer)
+                if not length or not packet:
+                    break
+                stage_open = False
+                if packet[0] == 3:
+                    end = 9 + struct.unpack(">I", packet[5:9])[0]
+                    leaf = packet[9:end].rsplit(b"/", 1)[-1]
+                    stage_open = leaf.startswith(b".panejet-edit-")
+                    staged = staged or stage_open
+                if stage_open and fault == "refuseOpen":
+                    message = b"Fixture refused staging OPEN"
+                    reply = bytes([101]) + packet[1:5] + struct.pack(">II", 3, len(message)) + message + bytes(4)
+                    sys.stdout.buffer.write(struct.pack(">I", len(reply)) + reply)
+                    sys.stdout.buffer.flush()
+                    continue
+                server.stdin.write(length + packet)
+                server.stdin.flush()
+                reply_length, reply = frame(server.stdout)
+                if stage_open and fault == "loseOpen":
+                    assert reply[0] == 102  # The server opened the staging file.
+                    print("Connection closed by remote host", file=sys.stderr, flush=True)
+                    time.sleep(0.25)  # Let stderr reach the client before stdout closes.
+                    break
+                selected = {"write": 6, "close": 4, "publish": 200, "replace": 200}.get(fault)
+                extension = b"posix-rename@openssh.com" if fault == "replace" else b"hardlink@openssh.com"
+                if staged and packet[0] == selected and (selected != 200 or extension in packet):
+                    break
+                sys.stdout.buffer.write(reply_length + reply)
+                sys.stdout.buffer.flush()
+        finally:
+            server.terminate()
+            server.wait()
+        """#.write(to: proxy, atomically: true, encoding: .utf8)
+        return proxy
+    }
+
+    @MainActor @Test(arguments: [true, false])
+    func overwritePersistsUnknownOpenAcrossRestartButClearsExplicitRefusal(losesReply: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.stop() }
+        let proxy = try faultProxy(in: fixture.directory)
+        let binding = UUID()
+        var opened: URL?
+        let model = FileBrowserModel(edits: fixture.store, openInEditor: { url, _ in opened = url }) { _ in
+            let transport = try SFTPTransport(executable: "/usr/bin/python3",
+                                              arguments: [proxy.path, losesReply ? "loseOpen" : "refuseOpen"])
+            return SFTPClient(transport: transport, editConnectionID: binding)
+        }
+        defer { model.disconnect() }
+        func waitForIdle() async throws {
+            for _ in 0..<300 {
+                if !model.busy { return }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            throw RemoteEditError.unconfirmed
+        }
+        model.observeTerminal(.ssh(SSHFileConnection(host: "fixture-host")), directory: nil)
+        try await waitForIdle()
+        model.navigate(fixture.remote.path)
+        try await waitForIdle()
+        model.activateFiles([try #require(model.files.first?.id)])
+        try await waitForIdle()
+        let bytes = Data("saved locally".utf8)
+        try bytes.write(to: #require(opened), options: .atomic)
+        await model.refreshEdits()
+        let copy = try #require(model.editCopies.first)
+        model.prepareOverwrite(copy)
+        try await waitForIdle()
+        model.approveOverwrite(try #require(model.overwriteReview))
+        try await waitForIdle()
+        model.disconnect()
+
+        let restarted = FileBrowserModel(edits: RemoteEditStore(location: fixture.work))
+        await restarted.refreshEdits()
+        let recovered = try #require(restarted.editCopies.first)
+        #expect(recovered.dirty)
+        #expect(try Data(contentsOf: #require(opened)) == bytes)
+        #expect(try Data(contentsOf: fixture.source) == Data("first".utf8))
+        #expect(!restarted.editConnectionIsCurrent(recovered))
+        if losesReply {
+            #expect(model.error == RemoteEditError.unconfirmed.localizedDescription)
+            let attempt = try #require(recovered.record.attempt)
+            #expect(attempt.name == fixture.source.lastPathComponent)
+            #expect(attempt.replacesOriginal == true)
+            #expect(try Data(contentsOf: fixture.remote.appendingPathComponent(attempt.stagingName)).isEmpty)
+        } else {
+            #expect(model.error == FileBrowserError.server("Fixture refused staging OPEN").localizedDescription)
+            #expect(recovered.record.attempt == nil)
+            #expect(try fixture.noRemoteTemporaryFile())
+        }
+    }
+
     @Test(arguments: InterruptedAt.allCases)
     func disconnectionRetainsJournalAndNeverTruncatesSource(_ step: InterruptedAt) async throws {
         let fixture = try Fixture()
@@ -284,45 +396,8 @@ struct RemoteFileEditingTests {
         edit.attempt = attempt
         try await fixture.store.update(edit)
 
-        // Forward packets to the system SFTP server, then lose precisely one
-        // response after the server has already carried out the request.
-        let proxy = fixture.directory.appendingPathComponent("protocol-fault.py")
-        try #"""
-        import struct
-        import subprocess
-        import sys
-
-        server = subprocess.Popen(["/usr/libexec/sftp-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-        staged = False
-
-        def frame(stream):
-            length = stream.read(4)
-            if len(length) != 4:
-                return b"", b""
-            return length, stream.read(struct.unpack(">I", length)[0])
-
-        try:
-            while True:
-                length, packet = frame(sys.stdin.buffer)
-                if not length or not packet:
-                    break
-                server.stdin.write(length + packet)
-                server.stdin.flush()
-                reply_length, reply = frame(server.stdout)
-                if packet[0] == 3:
-                    end = 9 + struct.unpack(">I", packet[5:9])[0]
-                    leaf = packet[9:end].rsplit(b"/", 1)[-1]
-                    staged = staged or leaf.startswith(b".panejet-edit-")
-                selected = {"write": 6, "close": 4, "publish": 200, "replace": 200}[sys.argv[1]]
-                extension = b"posix-rename@openssh.com" if sys.argv[1] == "replace" else b"hardlink@openssh.com"
-                if staged and packet[0] == selected and (selected != 200 or extension in packet):
-                    break
-                sys.stdout.buffer.write(reply_length + reply)
-                sys.stdout.buffer.flush()
-        finally:
-            server.terminate()
-            server.wait()
-        """#.write(to: proxy, atomically: true, encoding: .utf8)
+        // Drop one reply after the system server has carried out the request.
+        let proxy = try faultProxy(in: fixture.directory)
         let client = SFTPClient(
             transport: try SFTPTransport(executable: "/usr/bin/python3", arguments: [proxy.path, step.rawValue]),
             editConnectionID: edit.connectionID)

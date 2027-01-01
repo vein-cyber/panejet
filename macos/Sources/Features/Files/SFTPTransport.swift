@@ -110,7 +110,7 @@ final class SFTPTransport: @unchecked Sendable {
         let detail = (String(data: diagnostics, encoding: .utf8) ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         lock.unlock()
-        return detail.isEmpty ? FileBrowserError.disconnected : FileBrowserError.server(detail)
+        return detail.isEmpty ? FileBrowserError.disconnected : FileBrowserError.disconnectedWithDiagnostics(detail)
     }
 }
 

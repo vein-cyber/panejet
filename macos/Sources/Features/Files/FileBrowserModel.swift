@@ -955,7 +955,8 @@ final class FileBrowserModel: ObservableObject {
                     if completion == nil && !cleanupFailed { self.error = error.localizedDescription }
                     if automaticConnection, let failure = error as? FileBrowserError {
                         switch failure {
-                        case .disconnected, .timeout, .protocolError, .uploadCleanupFailed: connectionFailed = true
+                        case .disconnected, .disconnectedWithDiagnostics, .timeout, .protocolError, .uploadCleanupFailed:
+                            connectionFailed = true
                         default: break
                         }
                     }
