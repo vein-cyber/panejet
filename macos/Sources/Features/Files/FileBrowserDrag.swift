@@ -360,12 +360,17 @@ struct FileBrowserListKeys: NSViewRepresentable {
             stop()
             guard window != nil else { return }
             monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-                guard let self, event.window === window, let table = window?.firstResponder as? NSTableView,
-                      let scroll = table.enclosingScrollView else { return event }
-                let rect = scroll.convert(scroll.bounds, to: self)
-                guard bounds.contains(NSPoint(x: rect.midX, y: rect.midY)) else { return event }
-                return action?(event) == true ? nil : event
+                self?.handles(event) == true ? nil : event
             }
+        }
+
+        func handles(_ event: NSEvent) -> Bool {
+            guard event.type == .keyDown, event.window === window,
+                  let table = window?.firstResponder as? NSTableView,
+                  let scroll = table.enclosingScrollView else { return false }
+            let rect = scroll.convert(scroll.bounds, to: self)
+            guard bounds.contains(NSPoint(x: rect.midX, y: rect.midY)) else { return false }
+            return action?(event) == true
         }
 
         func stop() {

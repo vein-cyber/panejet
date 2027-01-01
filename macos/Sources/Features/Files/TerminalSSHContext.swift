@@ -64,6 +64,7 @@ enum TerminalSSHDetector {
             }
             var connection = session.connection
             connection.controlPath = launch.socket
+            connection.allowsRemoteEditing = launch.checkedHost
             return .ssh(connection)
         }
         guard let argv = arguments(pid: primary[0].pid),

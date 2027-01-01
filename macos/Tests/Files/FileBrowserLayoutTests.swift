@@ -522,6 +522,33 @@ struct FileBrowserLayoutTests {
         #expect(table.selectedRow == 2)
         #expect(model.selectedFileID == model.visibleFiles[2].id)
         #expect(model.visibleFiles[2].kind == .file)
+        let monitor = try #require(findListMonitor(in: host))
+        func key(_ code: UInt16, _ characters: String, repeated: Bool = false) throws -> NSEvent {
+            try #require(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil, characters: characters,
+                charactersIgnoringModifiers: characters, isARepeat: repeated, keyCode: code))
+        }
+        #expect(monitor.handles(try key(49, " ")))
+        while model.busy, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(model.preview?.text == "preview fixture")
+        #expect(window.firstResponder === table)
+        #expect(monitor.handles(try key(49, " ", repeated: true)))
+        #expect(model.preview?.text == "preview fixture")
+        #expect(monitor.handles(try key(53, "\u{1b}")))
+        #expect(model.preview == nil)
+        #expect(window.firstResponder === table)
+        #expect(monitor.handles(try key(49, " ")))
+        #expect(monitor.handles(try key(49, " ")))
+        while model.busy, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(model.preview == nil)
+        let field = NSTextField(string: "")
+        host.addSubview(field)
+        defer { field.removeFromSuperview() }
+        #expect(window.makeFirstResponder(field))
+        #expect(!monitor.handles(try key(49, " ")))
+        #expect(!monitor.handles(try key(53, "\u{1b}")))
+        window.makeFirstResponder(table)
         let up = try #require(NSEvent.keyEvent(
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
             windowNumber: window.windowNumber, context: nil, characters: "\u{F700}",
@@ -541,6 +568,11 @@ struct FileBrowserLayoutTests {
         while model.busy, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(10)) }
         #expect(URL(fileURLWithPath: model.path).resolvingSymlinksInPath() ==
                 root.appendingPathComponent("folder-b").resolvingSymlinksInPath())
+    }
+
+    private func findListMonitor(in view: NSView) -> FileBrowserListKeys.Monitor? {
+        if let monitor = view as? FileBrowserListKeys.Monitor { return monitor }
+        return view.subviews.lazy.compactMap { findListMonitor(in: $0) }.first
     }
 
     private func findTable(in view: NSView) -> NSTableView? {

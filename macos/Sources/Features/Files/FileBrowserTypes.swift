@@ -10,10 +10,11 @@ struct BrowserFile: Identifiable, Hashable, Sendable {
     let ownership: UInt64?
     let permissions: UInt32?
     let localIdentity: LocalBrowserDirectory.Identity?
+    let hasExtendedAttributes: Bool
 
     init(
         path: String, name: String, kind: Kind, size: UInt64, modificationTime: UInt32? = nil,
-        ownership: UInt64? = nil, permissions: UInt32? = nil, localIdentity: LocalBrowserDirectory.Identity? = nil
+        ownership: UInt64? = nil, permissions: UInt32? = nil, hasExtendedAttributes: Bool = false, localIdentity: LocalBrowserDirectory.Identity? = nil
     ) {
         self.path = path
         self.name = name
@@ -23,6 +24,7 @@ struct BrowserFile: Identifiable, Hashable, Sendable {
         self.ownership = ownership
         self.permissions = permissions
         self.localIdentity = localIdentity
+        self.hasExtendedAttributes = hasExtendedAttributes
     }
 
     var id: String { path }
@@ -44,6 +46,7 @@ enum FileBrowserError: LocalizedError, Equatable {
     case invalidName, invalidHost, protocolError, disconnected, timeout, notRegularFile, tooManyFiles
     case changedLocation, nameConflict, singleFileRequired, transferType, transferInterrupted, uploadCleanupFailed
     case trashRestoreFailed(String)
+    case disconnectedWithDiagnostics(String)
     case server(String)
 
     var errorDescription: String? {
@@ -52,6 +55,8 @@ enum FileBrowserError: LocalizedError, Equatable {
         case .invalidHost: return String(localized: "This terminal's SSH connection cannot be used for file browsing.")
         case .protocolError: return String(localized: "The server returned an invalid SFTP response.")
         case .disconnected: return String(localized: "The terminal file connection is closed. Use Refresh to try again.")
+        case .disconnectedWithDiagnostics(let detail):
+            return FileBrowserError.disconnected.localizedDescription + "\n" + detail
         case .timeout: return String(localized: "The file operation timed out. Use Refresh before trying again.")
         case .notRegularFile: return String(localized: "Only regular files can be previewed or transferred.")
         case .tooManyFiles: return String(localized: "This folder has too many entries to display safely.")
@@ -158,6 +163,21 @@ actor LocalFileBrowser {
         return try handle.read(upToCount: 262_144) ?? Data()
     }
 
+    func editorURL(for file: BrowserFile, in directory: LocalBrowserDirectory) throws -> URL? {
+        guard file.kind == .file, let identity = file.localIdentity else { return nil }
+        let url = URL(fileURLWithPath: BrowserPath.join(directory.path, file.name))
+        let input = try directory.openFile(file.name, matching: identity)
+        defer { try? input.close() }
+        var info = stat()
+        guard fstat(input.fileDescriptor, &info) == 0 else { throw browserPOSIXError() }
+        guard info.st_size <= RemoteEditContent.limit,
+              FileManager.default.isWritableFile(atPath: url.path) else { return nil }
+        let bytes = try input.read(upToCount: RemoteEditContent.limit + 1) ?? Data()
+        guard (try? RemoteEditContent.validate(bytes)) != nil else { return nil }
+        guard try directory.identity(of: file.name) == identity else { throw FileBrowserError.changedLocation }
+        return url
+    }
+
     func openDirectory(_ path: String) throws -> LocalBrowserDirectory {
         try LocalBrowserDirectory(URL(fileURLWithPath: path, isDirectory: true))
     }
@@ -232,6 +252,7 @@ struct SSHFileConnection: Sendable, Equatable {
     var options: [String] = []
     var authentication: SSHAuthentication = .system
     var controlPath: String?
+    var allowsRemoteEditing = false
 
     static func validCredentialPath(_ path: String) -> Bool {
         path.hasPrefix("/") && path.utf8.count <= 4096 && !path.contains("${") &&
@@ -244,6 +265,14 @@ struct SSHFileConnection: Sendable, Equatable {
         "hostname", "user", "port", "identityfile", "certificatefile", "identityagent", "identitiesonly",
         "proxyjump", "hostkeyalias", "userknownhostsfile", "addressfamily", "bindaddress"
     ]
+
+    /// A managed master is already authenticated. If the mux channel cannot
+    /// open, the failing proxy prevents OpenSSH from dialing a fallback host.
+    func managedSFTPArguments() -> [String]? {
+        guard let controlPath else { return nil }
+        return ["-F", "none", "-T", "-a", "-x", "-s", "-oBatchMode=yes",
+                "-oProxyCommand=/usr/bin/false", "-S", controlPath, "--", host, "sftp"]
+    }
 
     func arguments() throws -> [String] {
         // Use a separate, noninteractive SFTP connection with strict host-key checks.

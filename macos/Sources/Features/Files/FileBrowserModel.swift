@@ -6,8 +6,16 @@ final class FileBrowserModel: ObservableObject {
     struct Preview: Identifiable {
         let id = UUID()
         let name: String
-        let text: String?
-        let truncated: Bool
+        var text: String? = nil
+        var truncated = false
+        var isDirectory = false
+        var loading = false
+    }
+
+    struct OverwriteReview: Identifiable {
+        let id = UUID()
+        let copy: RemoteEditCopy
+        let digest: Data
     }
 
     struct Target: Sendable {
@@ -35,7 +43,9 @@ final class FileBrowserModel: ObservableObject {
     }
     @Published private(set) var isEditingPath = false
     @Published var pathDraft = ""
-    @Published var selectedFileID: BrowserFile.ID?
+    @Published var selectedFileID: BrowserFile.ID? {
+        didSet { if selectedFileID != oldValue { preview = nil } }
+    }
     @Published private(set) var remoteHost: String? {
         didSet { if remoteHost != oldValue { cancelEditingPath() } }
     }
@@ -50,6 +60,12 @@ final class FileBrowserModel: ObservableObject {
     }
     @Published private(set) var interruptedUploads: [InterruptedUpload] = []
     @Published var preview: Preview?
+    @Published private(set) var editCopies: [RemoteEditCopy] = []
+    @Published private(set) var overwriteReview: OverwriteReview?
+    private var offeredVersions: [UUID: Data] = [:]
+    private let edits: RemoteEditStore
+    private let openInEditor: (URL, URL?) async throws -> Void
+    private var exportedEdits: [UUID: Data] = [:]
     @Published var showsHidden = false {
         didSet { reconcileSelection() }
     }
@@ -61,6 +77,7 @@ final class FileBrowserModel: ObservableObject {
     private let makeConnection: (SSHFileConnection) throws -> SFTPClient
     private var remote: SFTPClient?
     private var localDirectory: LocalBrowserDirectory?
+    private var editedLocalListing: UUID?
     private var listedRemoteDirectory: BrowserFile?
     private var scope = UUID()
     private var surfaceID: UUID?
@@ -92,7 +109,13 @@ final class FileBrowserModel: ObservableObject {
         return hasRemoteDirectoryReport ? .following : .awaitingReport
     }
 
-    init(makeConnection: @escaping (SSHFileConnection) throws -> SFTPClient = { try SFTPClient(connection: $0) }) {
+    init(
+        edits: RemoteEditStore = .shared,
+        openInEditor: ((URL, URL?) async throws -> Void)? = nil,
+        makeConnection: @escaping (SSHFileConnection) throws -> SFTPClient = { try SFTPClient(connection: $0) }
+    ) {
+        self.edits = edits
+        self.openInEditor = openInEditor ?? Self.openWithWorkspace
         self.makeConnection = makeConnection
     }
 
@@ -323,33 +346,321 @@ final class FileBrowserModel: ObservableObject {
         guard !busy, canBrowse, ids.count == 1,
               let file = visibleFiles.first(where: { ids.contains($0.id) }) else { return }
         selectedFileID = file.id
+        preview = nil
+        switch file.kind {
+        case .directory:
+            navigate(file.path)
+        case .symbolicLink:
+            showPreview(file, navigateLinkedFolder: true)
+        case .file where remote?.editConnectionID != nil:
+            startEdit(file)
+        case .file where remote == nil:
+            openLocalFile(file)
+        default:
+            showPreview(file)
+        }
+    }
+
+    func togglePreview() {
+        if preview != nil { preview = nil; return }
+        guard let file = visibleFiles.first(where: { $0.id == selectedFileID }) else { return }
         showPreview(file)
     }
 
-    func showPreview(_ file: BrowserFile) {
-        guard !busy, canBrowse else { return }
-        if file.isDirectory { navigate(file.path); return }
+    func showPreview(_ file: BrowserFile, navigateLinkedFolder: Bool = false) {
+        guard !busy, canBrowse, visibleFiles.contains(file) else { return }
+        if file.isDirectory {
+            preview = Preview(name: file.name, isDirectory: true)
+            return
+        }
+        let placeholder = Preview(name: file.name, loading: true)
+        preview = placeholder
         let remote = remote
-        if file.kind == .symbolicLink { consumeDirectoryReport() }
+        if file.kind == .symbolicLink && navigateLinkedFolder { consumeDirectoryReport() }
         execute {
-            let target: BrowserFile
-            if file.kind == .symbolicLink {
-                if let remote { target = try await remote.resolve(file.path) } else { target = try await self.local.resolve(file.path) }
-            } else { target = file }
-            try Task.checkCancellation()
-            if target.isDirectory {
-                try await self.loadDirectory(target.path, remote: remote)
+            do {
+                let target: BrowserFile
+                if file.kind == .symbolicLink {
+                    if let remote { target = try await remote.resolve(file.path) } else { target = try await self.local.resolve(file.path) }
+                } else { target = file }
+                try Task.checkCancellation()
+                guard self.preview?.id == placeholder.id else { return }
+                if target.isDirectory && navigateLinkedFolder {
+                    self.preview = nil
+                    try await self.loadDirectory(target.path, remote: remote)
+                    return
+                }
+                let content = try await self.readPreview(target, name: file.name, remote: remote)
+                if self.preview?.id == placeholder.id { self.preview = content }
+            } catch {
+                if self.preview?.id == placeholder.id { self.preview = nil }
+                throw error
+            }
+        }
+    }
+
+    private func readPreview(_ target: BrowserFile, name: String, remote: SFTPClient?) async throws -> Preview {
+        guard target.kind == .file else { return Preview(name: name, isDirectory: target.isDirectory) }
+        let data: Data
+        if let remote { data = try await remote.preview(target.path) } else { data = try await local.preview(target.path) }
+        try Task.checkCancellation()
+        return Preview(name: name, text: RemoteEditContent.text(data) ?? BrowserPath.preview(data), truncated: target.size > UInt64(data.count))
+    }
+
+    private func openLocalFile(_ file: BrowserFile) {
+        guard let item = captureItem(file), let directory = item.target.local else { return }
+        execute {
+            if let url = try await self.local.editorURL(for: item.file, in: directory) {
+                try self.verifyLocalEntry(item, in: directory)
+                self.editedLocalListing = item.target.scope
+                try await self.openInEditor(url, nil)
+            } else {
+                self.preview = try await self.readPreview(file, name: file.name, remote: nil)
+            }
+        }
+    }
+
+    func refreshAfterLocalEdit() {
+        guard editedLocalListing == scope, let target = captureTarget(), target.local != nil else { return }
+        editedLocalListing = nil
+        execute { try await self.reload(target) }
+    }
+
+    func refreshEdits() async {
+        if let copies = try? await edits.copies(), copies != editCopies { editCopies = copies }
+    }
+
+    func editCopy(for file: BrowserFile) -> RemoteEditCopy? {
+        editCopies.first {
+            $0.record.connectionID == remote?.editConnectionID && $0.record.path.utf8.elementsEqual(file.path.utf8)
+        }
+    }
+
+    func startEdit(_ file: BrowserFile) {
+        guard let item = captureItem(file), let client = item.target.remote,
+              let connectionID = client.editConnectionID else { showPreview(file); return }
+        let host = remoteHost ?? ""
+        execute(transfer: client) {
+            if let record = try await self.edits.existing(path: file.path, connectionID: connectionID) {
+                try await self.launchEditor(record.id, application: nil)
                 return
             }
-            guard target.kind == .file else { throw FileBrowserError.notRegularFile }
-            let data: Data
-            if let remote { data = try await remote.preview(target.path) } else { data = try await self.local.preview(target.path) }
+            guard RemoteEditContent.accepts(file) else {
+                self.preview = try await self.readPreview(file, name: file.name, remote: client)
+                return
+            }
+            try await client.verifyDirectory(item.target.path, expected: item.target.remoteDirectory)
+            try await client.verifyEntry(item.file)
+            let source: (version: RemoteEditVersion, bytes: Data)
+            do {
+                source = try await client.editSource(file.path)
+            } catch RemoteEditError.unsupportedFile {
+                self.preview = try await self.readPreview(file, name: file.name, remote: client)
+                return
+            }
+            // SFTP timestamps have only second resolution. Compare complete reads.
+            guard try await client.editSource(file.path).version == source.version else { throw RemoteEditError.remoteChanged }
             try Task.checkCancellation()
-            self.preview = Preview(name: file.name, text: BrowserPath.preview(data), truncated: target.size > UInt64(data.count))
+            let record = try await self.edits.create(
+                host: host, path: file.path, connectionID: connectionID,
+                surfaceID: item.target.surfaceID, version: source.version, bytes: source.bytes)
+            await self.refreshEdits()
+            try Task.checkCancellation()
+            try await self.launchEditor(record.id, application: nil)
+        }
+    }
+
+    private func launchEditor(_ id: UUID, application: URL?) async throws {
+        let url = try await edits.editorURL(id)
+        try Task.checkCancellation()
+        try await openInEditor(url, application)
+    }
+
+    private static func openWithWorkspace(_ url: URL, application: URL?) async throws {
+        let workspace = NSWorkspace.shared
+        guard let editor = application ?? workspace.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") else {
+            throw RemoteEditError.unsupportedFile
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.addsToRecentItems = false
+        if application == nil {
+            // TextEdit otherwise interprets HTML and RTF rather than editing the
+            // source. Pass settings to the new process, not the user's defaults.
+            configuration.createsNewApplicationInstance = true
+            configuration.arguments = [
+                "-IgnoreHTML", "YES", "-IgnoreRichText", "YES", "-RichText", "NO",
+                "-SmartQuotes", "NO", "-SmartDashes", "NO",
+            ]
+        }
+        _ = try await workspace.open([url], withApplicationAt: editor, configuration: configuration)
+    }
+
+    func openEdit(_ id: UUID, application: URL? = nil) {
+        execute { try await self.launchEditor(id, application: application) }
+    }
+
+    func editConnectionIsCurrent(_ copy: RemoteEditCopy) -> Bool {
+        !connectionFailed && remote?.editConnectionID == copy.record.connectionID && surfaceID == copy.record.surfaceID
+    }
+
+    func offerPendingOverwrite() {
+        guard !busy, overwriteReview == nil, error == nil,
+              let copy = editCopies.first(where: {
+                  $0.dirty && $0.record.attempt == nil && editConnectionIsCurrent($0) && offeredVersions[$0.id] != $0.digest
+              }) else { return }
+        prepareOverwrite(copy, automatic: true)
+    }
+
+    func prepareOverwrite(_ copy: RemoteEditCopy, automatic: Bool = false) {
+        guard !busy, overwriteReview == nil, copy.dirty, copy.record.attempt == nil,
+              editConnectionIsCurrent(copy), let client = remote else { return }
+        execute(transfer: client) {
+            let bytes: Data
+            if automatic {
+                guard let stable = try? await self.edits.snapshot(copy.id) else { return }
+                bytes = stable
+            } else {
+                bytes = try await self.edits.snapshot(copy.id)
+            }
+            let digest = RemoteEditContent.digest(bytes)
+            guard copy.digest == digest else { return }
+            self.offeredVersions[copy.id] = digest
+            try await client.checkOverwrite(copy.record)
+            try Task.checkCancellation()
+            self.overwriteReview = OverwriteReview(copy: copy, digest: digest)
+        }
+    }
+
+    func dismissOverwrite() { overwriteReview = nil }
+
+    func approveOverwrite(_ review: OverwriteReview) {
+        guard !busy, overwriteReview?.id == review.id else { return }
+        overwriteReview = nil
+        let copy = review.copy
+        guard editConnectionIsCurrent(copy), let client = remote else {
+            error = RemoteEditError.connection.localizedDescription
+            return
+        }
+        let target = captureTarget()
+        execute(transfer: client) {
+            let bytes = try await self.edits.snapshot(copy.id)
+            guard RemoteEditContent.digest(bytes) == review.digest else { throw RemoteEditError.unstableCopy }
+            var record = copy.record
+            let attempt = RemoteEditAttempt(
+                name: record.originalName, token: UUID(), digest: review.digest, replacesOriginal: true)
+            record.attempt = attempt
+            try Task.checkCancellation()
+            try await self.edits.update(record)
+            do {
+                record.version = try await client.overwriteEdit(record, bytes: bytes, attempt: attempt)
+            } catch {
+                if case RemoteEditError.unconfirmed = error {
+                    // Keep the write intent for read-only reconciliation.
+                } else {
+                    record.attempt = nil
+                    try await self.edits.update(record)
+                }
+                await self.refreshEdits()
+                throw error
+            }
+            record.attempt = nil
+            record.returnedDigest = record.version.digest
+            try await self.edits.update(record)
+            await self.refreshEdits()
+            if let target, target.path == BrowserPath.parent(record.path) { try await self.reload(target) }
+        }
+    }
+
+    func suggestedEditName(_ copy: RemoteEditCopy) -> String {
+        let name = copy.record.localName as NSString
+        return name.deletingPathExtension + "-edited." + name.pathExtension
+    }
+
+    func publishEdit(_ copy: RemoteEditCopy, name: String) {
+        do {
+            try BrowserPath.validateName(name)
+            guard name != copy.record.originalName else {
+                throw RemoteEditError.unsupportedFile
+            }
+            guard editConnectionIsCurrent(copy), let client = remote else { throw RemoteEditError.connection }
+            guard copy.record.attempt == nil else { throw RemoteEditError.unconfirmed }
+            let target = captureTarget()
+            execute(transfer: client) {
+                let bytes = try await self.edits.snapshot(copy.id)
+                let digest = RemoteEditContent.digest(bytes)
+                guard digest != (copy.record.returnedDigest ?? copy.record.version.digest) else { return }
+                let attempt = RemoteEditAttempt(name: name, token: UUID(), digest: digest)
+                var record = copy.record
+                record.attempt = attempt
+                try Task.checkCancellation()
+                try await self.edits.update(record)
+                let cleaned: Bool
+                do {
+                    cleaned = try await client.publishEdit(record, bytes: bytes, attempt: attempt)
+                } catch {
+                    if case RemoteEditError.unconfirmed = error {
+                        // Keep the intent. Neither a restart nor a new connection may retry it.
+                    } else {
+                        record.attempt = nil
+                        try await self.edits.update(record)
+                    }
+                    await self.refreshEdits()
+                    throw error
+                }
+                record.returnedDigest = digest
+                record.attempt = cleaned ? nil : attempt
+                record.cleanupOnly = !cleaned
+                try await self.edits.update(record)
+                await self.refreshEdits()
+                if let target, target.path == BrowserPath.parent(record.path) { try await self.reload(target) }
+            }
+        } catch { self.error = error.localizedDescription }
+    }
+
+    func confirmEditResult(_ copy: RemoteEditCopy) {
+        guard editConnectionIsCurrent(copy), let client = remote, let attempt = copy.record.attempt else { return }
+        execute(transfer: client) {
+            var record = copy.record
+            if attempt.replacesOriginal == true {
+                guard let version = try await client.confirmOverwrite(record, attempt: attempt) else {
+                    throw RemoteEditError.unconfirmed
+                }
+                record.version = version
+                record.attempt = nil
+            } else {
+                guard try await client.confirmEditResult(record, attempt: attempt) else { throw RemoteEditError.unconfirmed }
+                // Keep the recorded names so the user can inspect any residual.
+                record.cleanupOnly = true
+            }
+            record.returnedDigest = attempt.digest
+            try await self.edits.update(record)
+            await self.refreshEdits()
+        }
+    }
+
+    func exportEdit(_ id: UUID, to url: URL) {
+        execute {
+            self.exportedEdits[id] = try await self.edits.export(id, to: url)
+            await self.refreshEdits()
+        }
+    }
+
+    func canCloseEdit(_ copy: RemoteEditCopy) -> Bool {
+        guard let digest = copy.digest else { return exportedEdits[copy.id] != nil }
+        return !copy.dirty || exportedEdits[copy.id] == digest
+    }
+
+    func closeEdit(_ copy: RemoteEditCopy) {
+        guard canCloseEdit(copy), let digest = copy.digest ?? exportedEdits[copy.id] else { return }
+        execute {
+            try await self.edits.close(copy.id, matching: digest, recordedAttempt: copy.record.attempt)
+            self.exportedEdits[copy.id] = nil
+            await self.refreshEdits()
         }
     }
 
     private func stopPendingOperation() {
+        overwriteReview = nil
         scope = UUID()
         generation = UUID()
         task?.cancel()
@@ -644,7 +955,8 @@ final class FileBrowserModel: ObservableObject {
                     if completion == nil && !cleanupFailed { self.error = error.localizedDescription }
                     if automaticConnection, let failure = error as? FileBrowserError {
                         switch failure {
-                        case .disconnected, .timeout, .protocolError, .uploadCleanupFailed: connectionFailed = true
+                        case .disconnected, .disconnectedWithDiagnostics, .timeout, .protocolError, .uploadCleanupFailed:
+                            connectionFailed = true
                         default: break
                         }
                     }
