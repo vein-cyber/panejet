@@ -53,7 +53,7 @@ def stage(destination):
     require(
         not release["draft"]
         and not release["prerelease"]
-        and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+-cn\.[0-9]+", tag),
+        and re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-cn\.[0-9]+)?", tag),
         "Expected a current published PaneJet Release",
     )
     requested_tag = os.getenv("REQUESTED_TAG")
