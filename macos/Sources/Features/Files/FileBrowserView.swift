@@ -53,14 +53,16 @@ struct FileBrowserView: View {
                 .overlay {
                     if let preview = model.preview { quickPreview(preview).padding(6) }
                 }
-            if let copy = selectedPendingEdit {
+            if let review = model.overwriteReview {
+                Divider()
+                overwriteConfirmation(review)
+            } else if let copy = selectedPendingEdit {
                 Divider()
                 HStack {
                     Text("Edits ready to send").font(.caption).foregroundStyle(.secondary)
                     Spacer()
-                    Button("Send remote copy") { model.publishEdit(copy, name: model.suggestedEditName(copy)) }
+                    Button("Review overwrite") { model.prepareOverwrite(copy) }
                         .disabled(model.busy)
-                        .help(Text(verbatim: model.suggestedEditName(copy)))
                         .accessibilityIdentifier("fileBrowserSendSelectedEdit")
                 }.padding(8)
             }
@@ -85,6 +87,10 @@ struct FileBrowserView: View {
         .task {
             while !Task.isCancelled {
                 await model.refreshEdits()
+                if NSApp.isActive, !showsEdits, nameAction == nil, removing == nil, !showsRemoteIntegration,
+                   !model.isEditingPath, model.preview == nil {
+                    model.offerPendingOverwrite()
+                }
                 do { try await Task.sleep(for: .seconds(2)) } catch { break }
             }
         }
@@ -99,7 +105,7 @@ struct FileBrowserView: View {
         ) { if let nameAction { nameForm(nameAction) } }
         .sheet(isPresented: $showsRemoteIntegration) { remoteIntegrationForm }
         .sheet(isPresented: $showsEdits) { editCopiesSheet }
-        .onDisappear { model.preview = nil }
+        .onDisappear { model.preview = nil; model.dismissOverwrite() }
         .alert("File operation failed", isPresented: Binding(
             get: { !showsEdits && model.error != nil }, set: { if !$0, !showsEdits { model.error = nil } })
         ) {
@@ -466,6 +472,27 @@ struct FileBrowserView: View {
         }.padding(20).frame(width: 340)
     }
 
+    private func overwriteConfirmation(_ review: FileBrowserModel.OverwriteReview) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Replace remote file?").font(.headline)
+            Text(verbatim: review.copy.record.host + "\n" + review.copy.record.path)
+                .lineLimit(3)
+                .help(Text(verbatim: review.copy.record.path))
+            Text("Replace this file with the saved edit? Use this only for a private file you control. SFTP cannot exclude a concurrent writer or preserve hard links, ACLs, and extended attributes.")
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel") { model.dismissOverwrite() }
+                Button("Replace remote file") { model.approveOverwrite(review) }
+                    .disabled(model.busy)
+                    .accessibilityIdentifier("fileBrowserApproveOverwrite")
+            }
+        }
+        .font(.caption)
+        .padding(8)
+    }
+
     private var selectedPendingEdit: RemoteEditCopy? {
         guard let file = model.visibleFiles.first(where: { $0.id == model.selectedFileID }),
               let copy = model.editCopy(for: file), copy.dirty, copy.record.attempt == nil,
@@ -494,7 +521,7 @@ struct FileBrowserView: View {
                 }
                 if preview.truncated { Text("Preview limited to the first 256 KiB.").foregroundStyle(.secondary) }
             } else {
-                Text("This file is not UTF-8 text and cannot be previewed.")
+                Text("No supported text preview is available.")
                 Spacer()
             }
             Text("Read-only preview").font(.caption).foregroundStyle(.secondary)

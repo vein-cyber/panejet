@@ -464,7 +464,6 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         let home = try XCTUnwrap(fixture["localHome"])
         let name = "remote-edit.txt"
         let original = URL(fileURLWithPath: folder).appendingPathComponent(name)
-        let output = URL(fileURLWithPath: folder).appendingPathComponent("remote-edit-edited.txt")
         try updateConfig("""
         command = /bin/zsh
         shell-integration = zsh
@@ -504,23 +503,24 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         text.typeText("changed locally")
         text.typeKey("s", modifierFlags: .command)
         XCTAssertEqual(try Data(contentsOf: original), Data("original".utf8))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
-
         app.activate()
-        let send = app.windows.firstMatch.buttons["fileBrowserSendSelectedEdit"].firstMatch
-        XCTAssertTrue(send.waitForExistence(timeout: 8))
-        capture(app.windows.firstMatch, name: "manual-remote-edit")
-        send.click()
-        let written = NSPredicate { _, _ in (try? Data(contentsOf: output)) == Data("changed locally".utf8) }
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: written, object: nil)], timeout: 12), .completed)
+        let confirm = app.windows.firstMatch.buttons["fileBrowserApproveOverwrite"].firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 10))
         XCTAssertEqual(try Data(contentsOf: original), Data("original".utf8))
-        XCTAssertTrue(send.waitForNonExistence(timeout: 8))
+        capture(app.windows.firstMatch, name: "confirm-remote-overwrite")
+        confirm.click()
+        assertBytes(Data("changed locally".utf8), at: original)
 
         editor.activate()
         text.click()
         text.typeKey("a", modifierFlags: .command)
         text.typeText("unsent after restart")
         text.typeKey("s", modifierFlags: .command)
+        app.activate()
+        let cancel = app.windows.firstMatch.buttons["Cancel"].firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 10))
+        cancel.click()
+        XCTAssertEqual(try Data(contentsOf: original), Data("changed locally".utf8))
         app.terminate()
         app.launch()
         let recovered = app.windows.firstMatch.buttons["fileBrowserEditCopies"].firstMatch
@@ -530,7 +530,7 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
             .waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["Export local copy…"].firstMatch.exists)
         XCTAssertFalse(app.buttons["fileBrowserSendRemoteCopy"].firstMatch.exists)
-        XCTAssertEqual(try Data(contentsOf: output), Data("changed locally".utf8))
+        XCTAssertEqual(try Data(contentsOf: original), Data("changed locally".utf8))
         capture(app.windows.firstMatch, name: "recovered-remote-edit")
     }
 

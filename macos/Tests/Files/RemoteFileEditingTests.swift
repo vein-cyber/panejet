@@ -51,6 +51,65 @@ struct RemoteFileEditingTests {
         }
     }
 
+    @Test func textDetectionIgnoresSuffixAndExecutableBitsWithoutAcceptingBinary() async throws {
+        let fixture = try Fixture()
+        defer { fixture.stop() }
+        _ = try await fixture.client.start()
+        let local = LocalFileBrowser()
+        let directory = try await local.openDirectory(fixture.remote.path)
+        let cases: [(String, Data, Bool)] = [
+            (".env.example", Data("EXAMPLE=1".utf8), true), (".profile", Data("export A=1".utf8), true),
+            ("script.sh", Data("#!/bin/sh\n".utf8), true), ("page.html", Data("<p>source</p>".utf8), true),
+            ("note.xyz", Data("text".utf8), true), ("README", Data("text".utf8), true), ("empty", Data(), true),
+            ("utf8-bom.txt", Data([0xef, 0xbb, 0xbf, 0x41]), true),
+            ("utf16le.txt", Data([0xff, 0xfe, 0x41, 0]), true),
+            ("utf16be.txt", Data([0xfe, 0xff, 0, 0x41]), true),
+            ("utf32.txt", Data([0xff, 0xfe, 0, 0, 0x41, 0, 0, 0]), true),
+            ("image.txt", Data([0x89, 0x50, 0x4e, 0x47]), false),
+            ("binary", Data([0x7f, 0x45, 0x4c, 0x46]), false),
+            ("invalid.txt", Data([0xff, 0xfe, 0x41]), false),
+        ]
+        for (name, bytes, accepted) in cases {
+            let url = fixture.remote.appendingPathComponent(name)
+            try bytes.write(to: url)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+            let file = try #require(try await local.list(fixture.remote.path).first { $0.name == name })
+            #expect((try await local.editorURL(for: file, in: directory) != nil) == accepted, "local \(name)")
+            #expect((try? await fixture.client.editSource(url.path).bytes) == (accepted ? bytes : nil), "remote \(name)")
+        }
+    }
+
+    @Test func overwriteRefusesConflictAndPreservesOriginalPermissionOnSuccess() async throws {
+        let fixture = try Fixture()
+        defer { fixture.stop() }
+        try FileManager.default.setAttributes([.posixPermissions: 0o751], ofItemAtPath: fixture.source.path)
+        var record = try await fixture.open()
+        let edited = Data("new content".utf8)
+        let attempt = RemoteEditAttempt(name: record.originalName, token: UUID(), digest: RemoteEditContent.digest(edited),
+                                        replacesOriginal: true)
+        record.attempt = attempt
+        let modeDate = try #require(FileManager.default.attributesOfItem(atPath: fixture.source.path)[.modificationDate] as? Date)
+        try Data("other".utf8).write(to: fixture.source)
+        try FileManager.default.setAttributes([.modificationDate: modeDate], ofItemAtPath: fixture.source.path)
+        await #expect(throws: RemoteEditError.remoteChanged) {
+            try await fixture.client.overwriteEdit(record, bytes: edited, attempt: attempt)
+        }
+        #expect(try Data(contentsOf: fixture.source) == Data("other".utf8))
+        try Data("first".utf8).write(to: fixture.source)
+        try FileManager.default.setAttributes([.modificationDate: modeDate], ofItemAtPath: fixture.source.path)
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o771], ofItemAtPath: fixture.source.path)
+        await #expect(throws: (any Error).self) {
+            try await fixture.client.overwriteEdit(record, bytes: edited, attempt: attempt)
+        }
+        try FileManager.default.setAttributes([.posixPermissions: 0o751], ofItemAtPath: fixture.source.path)
+        let version = try await fixture.client.overwriteEdit(record, bytes: edited, attempt: attempt)
+        #expect(version.digest == attempt.digest)
+        #expect(version.permissions == record.version.permissions)
+        #expect(try Data(contentsOf: fixture.source) == edited)
+        #expect(try fixture.noRemoteTemporaryFile())
+    }
+
     @Test func stableCopySurvivesRestartAndOnlyFrozenBytesAreSent() async throws {
         let fixture = try Fixture()
         defer { fixture.stop() }
@@ -209,7 +268,7 @@ struct RemoteFileEditingTests {
         #expect(try Data(contentsOf: destination) == bytes)
     }
 
-    enum InterruptedAt: String, CaseIterable { case write, close, publish }
+    enum InterruptedAt: String, CaseIterable { case write, close, publish, replace }
 
     @Test(arguments: InterruptedAt.allCases)
     func disconnectionRetainsJournalAndNeverTruncatesSource(_ step: InterruptedAt) async throws {
@@ -219,7 +278,9 @@ struct RemoteFileEditingTests {
         let bytes = Data("only the explicitly sent bytes".utf8)
         let url = try await fixture.store.editorURL(edit.id)
         try bytes.write(to: url, options: .atomic)
-        let attempt = fixture.attempt("copy.txt", bytes)
+        let attempt = step == .replace
+            ? RemoteEditAttempt(name: edit.originalName, token: UUID(), digest: RemoteEditContent.digest(bytes), replacesOriginal: true)
+            : fixture.attempt("copy.txt", bytes)
         edit.attempt = attempt
         try await fixture.store.update(edit)
 
@@ -252,8 +313,9 @@ struct RemoteFileEditingTests {
                     end = 9 + struct.unpack(">I", packet[5:9])[0]
                     leaf = packet[9:end].rsplit(b"/", 1)[-1]
                     staged = staged or leaf.startswith(b".panejet-edit-")
-                selected = {"write": 6, "close": 4, "publish": 200}[sys.argv[1]]
-                if staged and packet[0] == selected and (selected != 200 or b"hardlink@openssh.com" in packet):
+                selected = {"write": 6, "close": 4, "publish": 200, "replace": 200}[sys.argv[1]]
+                extension = b"posix-rename@openssh.com" if sys.argv[1] == "replace" else b"hardlink@openssh.com"
+                if staged and packet[0] == selected and (selected != 200 or extension in packet):
                     break
                 sys.stdout.buffer.write(reply_length + reply)
                 sys.stdout.buffer.flush()
@@ -267,12 +329,21 @@ struct RemoteFileEditingTests {
         defer { client.cancel() }
         _ = try await client.start()
         await #expect(throws: RemoteEditError.unconfirmed) {
-            try await client.publishEdit(edit, bytes: bytes, attempt: attempt)
+            if step == .replace {
+                _ = try await client.overwriteEdit(edit, bytes: bytes, attempt: attempt)
+            } else {
+                _ = try await client.publishEdit(edit, bytes: bytes, attempt: attempt)
+            }
         }
 
         let reopened = RemoteEditStore(location: fixture.work)
         #expect(try await reopened.copies().first?.record.attempt == attempt)
         #expect(try await reopened.snapshot(edit.id) == bytes)
+        if step == .replace {
+            #expect(try Data(contentsOf: fixture.source) == bytes)
+            #expect(try fixture.noRemoteTemporaryFile())
+            return
+        }
         #expect(try Data(contentsOf: fixture.source) == Data("first".utf8))
         #expect(try Data(contentsOf: fixture.remote.appendingPathComponent(attempt.stagingName)) == bytes)
         let destination = fixture.remote.appendingPathComponent(attempt.name)

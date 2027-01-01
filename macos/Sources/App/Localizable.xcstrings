@@ -1,6 +1,76 @@
 {
   "sourceLanguage": "en",
   "strings": {
+    "External editing supports Unicode text files up to 8 MiB.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "外部编辑支持不超过 8 MiB 的 Unicode 文本文件。"
+          }
+        }
+      }
+    },
+    "This server or file does not qualify for atomic replacement. Keep the local copy or save it as a new file.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "此服务器或文件不满足原子替换条件。请保留本地副本或另存为新文件。"
+          }
+        }
+      }
+    },
+    "Review overwrite": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "确认回传"
+          }
+        }
+      }
+    },
+    "Replace remote file?": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "要覆盖远端文件吗？"
+          }
+        }
+      }
+    },
+    "Replace remote file": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "覆盖远端文件"
+          }
+        }
+      }
+    },
+    "Replace this file with the saved edit? Use this only for a private file you control. SFTP cannot exclude a concurrent writer or preserve hard links, ACLs, and extended attributes.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "用已保存的修改替换此文件？请仅对自己控制的私有文件执行此操作。SFTP 无法排除并发写入，也无法保留硬链接、ACL 和扩展属性。"
+          }
+        }
+      }
+    },
+    "No supported text preview is available.": {
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "没有可显示的文本预览。"
+          }
+        }
+      }
+    },
     "Open file": {
       "localizations": {
         "zh-Hans": {

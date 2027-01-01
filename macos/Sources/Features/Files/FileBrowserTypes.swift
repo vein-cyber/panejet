@@ -10,10 +10,11 @@ struct BrowserFile: Identifiable, Hashable, Sendable {
     let ownership: UInt64?
     let permissions: UInt32?
     let localIdentity: LocalBrowserDirectory.Identity?
+    let hasExtendedAttributes: Bool
 
     init(
         path: String, name: String, kind: Kind, size: UInt64, modificationTime: UInt32? = nil,
-        ownership: UInt64? = nil, permissions: UInt32? = nil, localIdentity: LocalBrowserDirectory.Identity? = nil
+        ownership: UInt64? = nil, permissions: UInt32? = nil, hasExtendedAttributes: Bool = false, localIdentity: LocalBrowserDirectory.Identity? = nil
     ) {
         self.path = path
         self.name = name
@@ -23,6 +24,7 @@ struct BrowserFile: Identifiable, Hashable, Sendable {
         self.ownership = ownership
         self.permissions = permissions
         self.localIdentity = localIdentity
+        self.hasExtendedAttributes = hasExtendedAttributes
     }
 
     var id: String { path }
@@ -159,14 +161,13 @@ actor LocalFileBrowser {
     }
 
     func editorURL(for file: BrowserFile, in directory: LocalBrowserDirectory) throws -> URL? {
-        guard file.kind == .file, RemoteEditContent.acceptsName(file.name),
-              let identity = file.localIdentity else { return nil }
+        guard file.kind == .file, let identity = file.localIdentity else { return nil }
         let url = URL(fileURLWithPath: BrowserPath.join(directory.path, file.name))
         let input = try directory.openFile(file.name, matching: identity)
         defer { try? input.close() }
         var info = stat()
         guard fstat(input.fileDescriptor, &info) == 0 else { throw browserPOSIXError() }
-        guard info.st_mode & 0o7111 == 0, info.st_size <= RemoteEditContent.limit,
+        guard info.st_size <= RemoteEditContent.limit,
               FileManager.default.isWritableFile(atPath: url.path) else { return nil }
         let bytes = try input.read(upToCount: RemoteEditContent.limit + 1) ?? Data()
         guard (try? RemoteEditContent.validate(bytes)) != nil else { return nil }

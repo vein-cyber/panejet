@@ -33,7 +33,7 @@ actor SFTPClient {
         while response.offset < response.data.count {
             let name = try response.string()
             let value = try response.bytes()
-            if name == "hardlink@openssh.com" || name == "fsync@openssh.com" {
+            if ["hardlink@openssh.com", "fsync@openssh.com", "posix-rename@openssh.com"].contains(name) {
                 guard extensions[name] == nil else { throw FileBrowserError.protocolError }
                 extensions[name] = String(bytes: value, encoding: .utf8) ?? ""
             }
@@ -52,7 +52,7 @@ actor SFTPClient {
 
     @discardableResult
     func verifyDirectory(_ path: String, expected: BrowserFile? = nil) throws -> BrowserFile {
-        guard BrowserPath.isAbsoluteNormalized(path), try realpath(path) == path,
+        guard BrowserPath.isAbsoluteNormalized(path), try realpath(path).utf8.elementsEqual(path.utf8),
               let current = try attributes(path), current.kind == .directory,
               expected == nil || expected == current else {
             throw FileBrowserError.changedLocation
@@ -281,26 +281,58 @@ actor SFTPClient {
         return (RemoteEditVersion(entry: entry, directory: directory, bytes: bytes), bytes)
     }
 
-    /// SFTP v3 has no compare-and-swap. Publish a new name with link(2)
-    /// semantics so even a destination created during the final request survives.
-    func publishEdit(
+    func checkOverwrite(_ edit: RemoteEditRecord) throws {
+        guard edit.connectionID == editConnectionID, editConnectionID != nil else { throw RemoteEditError.connection }
+        guard !edit.path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains),
+              extensions["posix-rename@openssh.com"] == "1", extensions["fsync@openssh.com"] == "1",
+              let mode = edit.version.permissions, mode & 0o7022 == 0, mode & 0o600 == 0o600,
+              edit.version.ownership == edit.version.directoryOwnership,
+              edit.version.hasExtendedAttributes != true else {
+            throw RemoteEditError.overwriteUnavailable
+        }
+        try verifyEditDirectory(BrowserPath.parent(edit.path), version: edit.version)
+        try verifyEditSource(edit)
+    }
+
+    /// Save-as keeps the original exclusive hard-link publication. Overwrite
+    /// requires an explicitly confirmed attempt and a separate checked path.
+    func publishEdit(_ edit: RemoteEditRecord, bytes: Data, attempt: RemoteEditAttempt) throws -> Bool {
+        guard attempt.replacesOriginal != true else { throw RemoteEditError.overwriteUnavailable }
+        return try sendEdit(edit, bytes: bytes, attempt: attempt).cleaned
+    }
+
+    func overwriteEdit(_ edit: RemoteEditRecord, bytes: Data, attempt: RemoteEditAttempt) throws -> RemoteEditVersion {
+        guard attempt.replacesOriginal == true, edit.attempt == attempt else {
+            throw RemoteEditError.overwriteUnavailable
+        }
+        return try sendEdit(edit, bytes: bytes, attempt: attempt).version
+    }
+
+    private func sendEdit(
         _ edit: RemoteEditRecord, bytes: Data, attempt: RemoteEditAttempt
-    ) throws -> Bool {
+    ) throws -> (cleaned: Bool, version: RemoteEditVersion) {
         guard edit.connectionID == editConnectionID, editConnectionID != nil else {
             throw RemoteEditError.connection
         }
-        guard extensions["hardlink@openssh.com"] == "1" else { throw RemoteEditError.directory }
+        let overwrite = attempt.replacesOriginal == true
+        if overwrite {
+            try checkOverwrite(edit)
+        } else if extensions["hardlink@openssh.com"] != "1" {
+            throw RemoteEditError.directory
+        }
+        let expectedMode = overwrite ? edit.version.permissions ?? 0 : 0o100600
         let parent = BrowserPath.parent(edit.path)
         let directory = try verifyEditDirectory(parent, version: edit.version)
-        try verifyEditSource(edit)
+        if !overwrite { try verifyEditSource(edit) }
         try BrowserPath.validateName(attempt.name)
         try RemoteEditContent.validate(bytes)
-        guard attempt.name != edit.originalName, attempt.digest == RemoteEditContent.digest(bytes) else {
+        guard (overwrite ? attempt.name.utf8.elementsEqual(edit.originalName.utf8) : attempt.name != edit.originalName),
+              attempt.digest == RemoteEditContent.digest(bytes) else {
             throw RemoteEditError.unstableCopy
         }
-        let destination = BrowserPath.join(parent, attempt.name)
+        let destination = overwrite ? edit.path : BrowserPath.join(parent, attempt.name)
         let staging = BrowserPath.join(parent, attempt.stagingName)
-        guard try attributes(destination) == nil else { throw FileBrowserError.nameConflict }
+        if !overwrite, try attributes(destination) != nil { throw FileBrowserError.nameConflict }
         try verifyDirectory(parent, expected: directory)
         try Task.checkCancellation()
 
@@ -320,6 +352,7 @@ actor SFTPClient {
 
         var closed = false
         var stagingDirectory: BrowserFile?
+        var committableStage: BrowserFile?
         var commitSent = false
         defer { if !closed { try? close(file) } }
         do {
@@ -335,45 +368,57 @@ actor SFTPClient {
                 let chunk = bytes.subdata(in: offset..<min(offset + 32_768, bytes.count))
                 try status(request(6) { $0.putBytes(file); $0.put64(UInt64(offset)); $0.putBytes(chunk) })
             }
+            if expectedMode != 0o100600 {
+                try status(request(10) {
+                    $0.putBytes(file)
+                    $0.put(4) // SSH_FILEXFER_ATTR_PERMISSIONS
+                    $0.put(expectedMode & 0o777)
+                })
+            }
             let staged = try handleAttributes(file, at: staging)
-            guard staged.permissions == 0o100600, staged.ownership == created.ownership,
-                  staged.size == bytes.count, try readEditBytes(file) == bytes else {
+            guard staged.permissions == expectedMode, staged.ownership == created.ownership,
+                  !staged.hasExtendedAttributes, staged.size == bytes.count, try readEditBytes(file) == bytes else {
                 throw RemoteEditError.directory
             }
             if extensions["fsync@openssh.com"] == "1" {
                 try status(request(200) { $0.putString("fsync@openssh.com"); $0.putBytes(file) })
             }
+            committableStage = staged
             try close(file)
             closed = true
-            try verifyEditSource(edit)
             try verifyDirectory(parent, expected: created)
             try verifyStaging(staging, expected: staged)
-            guard try attributes(destination) == nil else { throw FileBrowserError.nameConflict }
+            if !overwrite, try attributes(destination) != nil { throw FileBrowserError.nameConflict }
+            try verifyEditSource(edit)
             try Task.checkCancellation()
             commitSent = true
             do {
+                // POSIX rename is atomic at the directory-entry level. It
+                // still has no compare-and-swap against the version above.
                 try status(request(200) {
-                    $0.putString("hardlink@openssh.com")
+                    $0.putString(overwrite ? "posix-rename@openssh.com" : "hardlink@openssh.com")
                     $0.putString(staging)
                     $0.putString(destination)
                 })
             } catch FileBrowserError.server(let message) {
-                // A status response establishes that the link failed.
+                // A status response establishes that publication failed.
                 commitSent = false
-                if try attributes(destination) != nil { throw FileBrowserError.nameConflict }
+                if !overwrite, try attributes(destination) != nil { throw FileBrowserError.nameConflict }
                 throw FileBrowserError.server(message)
             }
             let after = try verifyEditDirectory(parent, version: edit.version)
             guard let saved = try attributes(destination), saved.kind == .file,
                   saved.ownership == staged.ownership, saved.permissions == staged.permissions,
                   try readEditFile(saved) == bytes else { throw RemoteEditError.unconfirmed }
+            let version = RemoteEditVersion(entry: saved, directory: after, bytes: bytes)
+            if overwrite { return (true, version) }
             // A confirmed destination remains valid if removing its staging link fails.
             do {
                 try verifyDirectory(parent, expected: after)
                 try verifyStaging(staging, expected: staged)
                 try status(request(13) { $0.putString(staging) })
-                return true
-            } catch { return false }
+                return (true, version)
+            } catch { return (false, version) }
         } catch {
             if commitSent { throw RemoteEditError.unconfirmed }
             do {
@@ -382,14 +427,28 @@ actor SFTPClient {
                 if !closed {
                     try verifyStaging(staging, expected: handleAttributes(file, at: staging))
                 } else {
-                    guard let staged = try attributes(staging), staged.kind == .file,
-                          staged.ownership == stagingDirectory.ownership, staged.permissions == 0o100600,
+                    guard let staged = committableStage,
+                          try attributes(staging) == staged,
                           try readEditFile(staged) == bytes else { throw RemoteEditError.unconfirmed }
                 }
                 try status(request(13) { $0.putString(staging) })
             } catch { throw RemoteEditError.unconfirmed }
             throw error
         }
+    }
+
+    func confirmOverwrite(_ edit: RemoteEditRecord, attempt: RemoteEditAttempt) throws -> RemoteEditVersion? {
+        guard attempt.replacesOriginal == true, edit.connectionID == editConnectionID, editConnectionID != nil,
+              attempt.name.utf8.elementsEqual(edit.originalName.utf8) else { throw RemoteEditError.connection }
+        try verifyEditDirectory(BrowserPath.parent(edit.path), version: edit.version)
+        let result = try editSource(edit.path)
+        let version = result.version
+        guard version.digest == attempt.digest, version.ownership == edit.version.ownership,
+              version.permissions == edit.version.permissions,
+              version.directoryOwnership == edit.version.directoryOwnership,
+              version.directoryPermissions == edit.version.directoryPermissions,
+              try attributes(BrowserPath.join(BrowserPath.parent(edit.path), attempt.stagingName)) == nil else { return nil }
+        return version
     }
 
     func confirmEditResult(_ edit: RemoteEditRecord, attempt: RemoteEditAttempt) throws -> Bool {

@@ -3,11 +3,12 @@ import Darwin
 import Foundation
 
 enum RemoteEditError: LocalizedError {
-    case unsupportedFile, connection, directory, remoteChanged, unstableCopy, capacity, unconfirmed
+    case unsupportedFile, connection, directory, remoteChanged, unstableCopy, capacity, unconfirmed, overwriteUnavailable
 
     var errorDescription: String? {
         switch self {
-        case .unsupportedFile: String(localized: "External editing supports non-executable UTF-8 text files up to 8 MiB.")
+        case .unsupportedFile: String(localized: "External editing supports Unicode text files up to 8 MiB.")
+        case .overwriteUnavailable: String(localized: "This server or file does not qualify for atomic replacement. Keep the local copy or save it as a new file.")
         case .connection: String(localized: "The original PaneJet SSH connection is unavailable. Export the local copy to keep your edits.")
         case .directory: String(localized: "This server or folder cannot safely create a remote copy. Export the local copy instead.")
         case .remoteChanged: String(localized: "The original remote file changed. Your edits are still in the local copy.")
@@ -20,27 +21,35 @@ enum RemoteEditError: LocalizedError {
 
 enum RemoteEditContent {
     static let limit = 8 * 1_024 * 1_024
-    static let suffixes: Set<String> = [
-        "txt", "md", "markdown", "csv", "tsv", "log", "ini", "conf", "cfg", "json", "yaml", "yml", "toml",
-        "c", "h", "cpp", "hpp", "swift", "zig", "rs", "go", "py", "rb", "js", "ts", "jsx", "tsx", "css", "sql",
-        "sh", "bash", "zsh", "fish",
-    ]
-
-    static func acceptsName(_ name: String) -> Bool {
-        let suffix = (name as NSString).pathExtension.lowercased()
-        return suffix.isEmpty || suffixes.contains(suffix)
+    static func accepts(_ file: BrowserFile) -> Bool {
+        file.kind == .file && file.size <= limit &&
+            file.modificationTime != nil && file.ownership != nil && file.permissions != nil
     }
 
-    static func accepts(_ file: BrowserFile) -> Bool {
-        acceptsName(file.name) && file.kind == .file && file.size <= limit &&
-            file.modificationTime != nil && file.ownership != nil &&
-            file.permissions.map { $0 & 0o7111 == 0 } == true
+    static func text(_ bytes: Data) -> String? {
+        let signature = Array(bytes.prefix(4))
+        let encoding: String.Encoding
+        let prefix: Int
+        switch signature {
+        case [0xff, 0xfe, 0, 0]: (encoding, prefix) = (.utf32LittleEndian, 4)
+        case [0, 0, 0xfe, 0xff]: (encoding, prefix) = (.utf32BigEndian, 4)
+        case _ where signature.starts(with: [0xff, 0xfe]): (encoding, prefix) = (.utf16LittleEndian, 2)
+        case _ where signature.starts(with: [0xfe, 0xff]): (encoding, prefix) = (.utf16BigEndian, 2)
+        case _ where signature.starts(with: [0xef, 0xbb, 0xbf]): (encoding, prefix) = (.utf8, 3)
+        default: (encoding, prefix) = (.utf8, 0)
+        }
+        let payload = bytes.dropFirst(prefix)
+        // Foundation can silently discard an incomplete trailing UTF-16 unit.
+        guard let text = String(data: payload, encoding: encoding),
+              text.data(using: encoding) == payload,
+              text.unicodeScalars.allSatisfy({
+                  $0.properties.generalCategory != .control || $0 == "\t" || $0 == "\r" || $0 == "\n"
+              }) else { return nil }
+        return text
     }
 
     static func validate(_ bytes: Data) throws {
-        guard bytes.count <= limit, !bytes.contains(0), String(data: bytes, encoding: .utf8) != nil else {
-            throw RemoteEditError.unsupportedFile
-        }
+        guard bytes.count <= limit, text(bytes) != nil else { throw RemoteEditError.unsupportedFile }
     }
 
     static func digest(_ bytes: Data) -> Data { Data(SHA256.hash(data: bytes)) }
@@ -53,6 +62,7 @@ struct RemoteEditVersion: Codable, Equatable, Sendable {
     let permissions: UInt32?
     let directoryOwnership: UInt64?
     let directoryPermissions: UInt32?
+    let hasExtendedAttributes: Bool?
     let digest: Data
 
     init(entry: BrowserFile, directory: BrowserFile, bytes: Data) {
@@ -62,6 +72,7 @@ struct RemoteEditVersion: Codable, Equatable, Sendable {
         permissions = entry.permissions
         directoryOwnership = directory.ownership
         directoryPermissions = directory.permissions
+        hasExtendedAttributes = entry.hasExtendedAttributes ? true : nil
         digest = RemoteEditContent.digest(bytes)
     }
 }
@@ -70,6 +81,7 @@ struct RemoteEditAttempt: Codable, Equatable, Sendable {
     let name: String
     let token: UUID
     let digest: Data
+    var replacesOriginal: Bool? = nil
 
     var stagingName: String { ".panejet-edit-" + token.uuidString }
 }
@@ -81,7 +93,7 @@ struct RemoteEditRecord: Codable, Equatable, Sendable, Identifiable {
     let host: String
     let path: String
     let localName: String
-    let version: RemoteEditVersion
+    var version: RemoteEditVersion
     var returnedDigest: Data?
     var attempt: RemoteEditAttempt?
     var cleanupOnly = false

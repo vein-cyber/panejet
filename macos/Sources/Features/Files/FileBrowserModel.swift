@@ -12,6 +12,12 @@ final class FileBrowserModel: ObservableObject {
         var loading = false
     }
 
+    struct OverwriteReview: Identifiable {
+        let id = UUID()
+        let copy: RemoteEditCopy
+        let digest: Data
+    }
+
     struct Target: Sendable {
         fileprivate let scope: UUID
         fileprivate let path: String
@@ -55,6 +61,8 @@ final class FileBrowserModel: ObservableObject {
     @Published private(set) var interruptedUploads: [InterruptedUpload] = []
     @Published var preview: Preview?
     @Published private(set) var editCopies: [RemoteEditCopy] = []
+    @Published private(set) var overwriteReview: OverwriteReview?
+    private var offeredVersions: [UUID: Data] = [:]
     private let edits: RemoteEditStore
     private let openInEditor: (URL, URL?) async throws -> Void
     private var exportedEdits: [UUID: Data] = [:]
@@ -396,7 +404,7 @@ final class FileBrowserModel: ObservableObject {
         let data: Data
         if let remote { data = try await remote.preview(target.path) } else { data = try await local.preview(target.path) }
         try Task.checkCancellation()
-        return Preview(name: name, text: BrowserPath.preview(data), truncated: target.size > UInt64(data.count))
+        return Preview(name: name, text: RemoteEditContent.text(data) ?? BrowserPath.preview(data), truncated: target.size > UInt64(data.count))
     }
 
     private func openLocalFile(_ file: BrowserFile) {
@@ -475,6 +483,15 @@ final class FileBrowserModel: ObservableObject {
         }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.addsToRecentItems = false
+        if application == nil {
+            // TextEdit otherwise interprets HTML and RTF rather than editing the
+            // source. Pass settings to the new process, not the user's defaults.
+            configuration.createsNewApplicationInstance = true
+            configuration.arguments = [
+                "-IgnoreHTML", "YES", "-IgnoreRichText", "YES", "-RichText", "NO",
+                "-SmartQuotes", "NO", "-SmartDashes", "NO",
+            ]
+        }
         _ = try await workspace.open([url], withApplicationAt: editor, configuration: configuration)
     }
 
@@ -486,6 +503,74 @@ final class FileBrowserModel: ObservableObject {
         !connectionFailed && remote?.editConnectionID == copy.record.connectionID && surfaceID == copy.record.surfaceID
     }
 
+    func offerPendingOverwrite() {
+        guard !busy, overwriteReview == nil, error == nil,
+              let copy = editCopies.first(where: {
+                  $0.dirty && $0.record.attempt == nil && editConnectionIsCurrent($0) && offeredVersions[$0.id] != $0.digest
+              }) else { return }
+        prepareOverwrite(copy, automatic: true)
+    }
+
+    func prepareOverwrite(_ copy: RemoteEditCopy, automatic: Bool = false) {
+        guard !busy, overwriteReview == nil, copy.dirty, copy.record.attempt == nil,
+              editConnectionIsCurrent(copy), let client = remote else { return }
+        execute(transfer: client) {
+            let bytes: Data
+            if automatic {
+                guard let stable = try? await self.edits.snapshot(copy.id) else { return }
+                bytes = stable
+            } else {
+                bytes = try await self.edits.snapshot(copy.id)
+            }
+            let digest = RemoteEditContent.digest(bytes)
+            guard copy.digest == digest else { return }
+            self.offeredVersions[copy.id] = digest
+            try await client.checkOverwrite(copy.record)
+            try Task.checkCancellation()
+            self.overwriteReview = OverwriteReview(copy: copy, digest: digest)
+        }
+    }
+
+    func dismissOverwrite() { overwriteReview = nil }
+
+    func approveOverwrite(_ review: OverwriteReview) {
+        guard !busy, overwriteReview?.id == review.id else { return }
+        overwriteReview = nil
+        let copy = review.copy
+        guard editConnectionIsCurrent(copy), let client = remote else {
+            error = RemoteEditError.connection.localizedDescription
+            return
+        }
+        let target = captureTarget()
+        execute(transfer: client) {
+            let bytes = try await self.edits.snapshot(copy.id)
+            guard RemoteEditContent.digest(bytes) == review.digest else { throw RemoteEditError.unstableCopy }
+            var record = copy.record
+            let attempt = RemoteEditAttempt(
+                name: record.originalName, token: UUID(), digest: review.digest, replacesOriginal: true)
+            record.attempt = attempt
+            try Task.checkCancellation()
+            try await self.edits.update(record)
+            do {
+                record.version = try await client.overwriteEdit(record, bytes: bytes, attempt: attempt)
+            } catch {
+                if case RemoteEditError.unconfirmed = error {
+                    // Keep the write intent for read-only reconciliation.
+                } else {
+                    record.attempt = nil
+                    try await self.edits.update(record)
+                }
+                await self.refreshEdits()
+                throw error
+            }
+            record.attempt = nil
+            record.returnedDigest = record.version.digest
+            try await self.edits.update(record)
+            await self.refreshEdits()
+            if let target, target.path == BrowserPath.parent(record.path) { try await self.reload(target) }
+        }
+    }
+
     func suggestedEditName(_ copy: RemoteEditCopy) -> String {
         let name = copy.record.localName as NSString
         return name.deletingPathExtension + "-edited." + name.pathExtension
@@ -494,8 +579,7 @@ final class FileBrowserModel: ObservableObject {
     func publishEdit(_ copy: RemoteEditCopy, name: String) {
         do {
             try BrowserPath.validateName(name)
-            let suffix = (name as NSString).pathExtension.lowercased()
-            guard name != copy.record.originalName, RemoteEditContent.suffixes.contains(suffix) else {
+            guard name != copy.record.originalName else {
                 throw RemoteEditError.unsupportedFile
             }
             guard editConnectionIsCurrent(copy), let client = remote else { throw RemoteEditError.connection }
@@ -537,13 +621,20 @@ final class FileBrowserModel: ObservableObject {
         guard editConnectionIsCurrent(copy), let client = remote, let attempt = copy.record.attempt else { return }
         execute(transfer: client) {
             var record = copy.record
-            if try await client.confirmEditResult(record, attempt: attempt) {
-                record.returnedDigest = attempt.digest
-                record.cleanupOnly = true
+            if attempt.replacesOriginal == true {
+                guard let version = try await client.confirmOverwrite(record, attempt: attempt) else {
+                    throw RemoteEditError.unconfirmed
+                }
+                record.version = version
+                record.attempt = nil
+            } else {
+                guard try await client.confirmEditResult(record, attempt: attempt) else { throw RemoteEditError.unconfirmed }
                 // Keep the recorded names so the user can inspect any residual.
-                try await self.edits.update(record)
-                await self.refreshEdits()
-            } else { throw RemoteEditError.unconfirmed }
+                record.cleanupOnly = true
+            }
+            record.returnedDigest = attempt.digest
+            try await self.edits.update(record)
+            await self.refreshEdits()
         }
     }
 
@@ -569,6 +660,7 @@ final class FileBrowserModel: ObservableObject {
     }
 
     private func stopPendingOperation() {
+        overwriteReview = nil
         scope = UUID()
         generation = UUID()
         task?.cancel()

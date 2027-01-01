@@ -169,8 +169,10 @@ struct SFTPPacket {
             _ = try uint32() // atime changes during ordinary reads.
             modificationTime = try uint32()
         }
+        var hasExtendedAttributes = false
         if flags & 0x8000_0000 != 0 {
             let count = try uint32()
+            hasExtendedAttributes = count > 0
             guard count <= 1024 else { throw FileBrowserError.protocolError }
             for _ in 0..<count { _ = try bytes(); _ = try bytes() }
         }
@@ -182,6 +184,6 @@ struct SFTPPacket {
         default: kind = .other
         }
         return BrowserFile(path: path, name: name, kind: kind, size: size, modificationTime: modificationTime,
-                           ownership: ownership, permissions: permissions)
+                           ownership: ownership, permissions: permissions, hasExtendedAttributes: hasExtendedAttributes)
     }
 }

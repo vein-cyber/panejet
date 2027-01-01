@@ -249,13 +249,16 @@ struct FileBrowserTests {
         try await waitForIdle(model)
         #expect(opened.count == 2)
 
-        for name in ["program.command", "executable.txt", "binary.txt"] {
-            let protected = try #require(model.files.first { $0.name == name })
-            model.activateFiles([protected.id])
+        for name in ["program.command", "executable.txt"] {
+            model.activateFiles([try #require(model.files.first { $0.name == name }).id])
             try await waitForIdle(model)
-            #expect(model.preview?.name == name)
-            #expect(opened.count == 2)
+            #expect(model.preview == nil)
+            #expect(opened.last?.lastPathComponent == name)
         }
+        model.activateFiles([try #require(model.files.first { $0.name == "binary.txt" }).id])
+        try await waitForIdle(model)
+        #expect(model.preview?.name == "binary.txt")
+        #expect(opened.count == 4)
         model.filter = "no matches"
         model.activateFiles([file.id])
         #expect(model.preview == nil)
@@ -299,6 +302,74 @@ struct FileBrowserTests {
         #expect(try Data(contentsOf: original) == source)
         let recovered = try await store.copies()
         #expect(recovered.count == 1 && recovered.first?.dirty == true)
+    }
+
+    @MainActor @Test func overwriteConsentTracksTheSavedBytesAndCancelIsReadOnly() async throws {
+        let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
+        let root = home.appendingPathComponent(".panejet-consent-" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let remote = root.appendingPathComponent("remote")
+        let privateDirectory: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: privateDirectory)
+        try FileManager.default.createDirectory(at: remote, withIntermediateDirectories: false, attributes: privateDirectory)
+        let original = remote.appendingPathComponent(".env.example")
+        let initial = Data("first".utf8)
+        try initial.write(to: original)
+        try FileManager.default.setAttributes([.posixPermissions: 0o640], ofItemAtPath: original.path)
+        let store = RemoteEditStore(location: root.appendingPathComponent("edits"))
+        var opened: URL?
+        let model = FileBrowserModel(edits: store, openInEditor: { url, _ in opened = url }) { _ in
+            SFTPClient(transport: try SFTPTransport(executable: "/usr/libexec/sftp-server", arguments: ["-d", remote.path]),
+                       editConnectionID: UUID())
+        }
+        defer { model.disconnect() }
+        model.showsHidden = true
+        model.observeTerminal(.ssh(SSHFileConnection(host: "fixture-host")), directory: nil)
+        try await waitForIdle(model)
+        model.activateFiles([try #require(model.files.first?.id)])
+        try await waitForIdle(model)
+        let local = try #require(opened)
+        let second = Data("second".utf8)
+        let third = Data("third".utf8)
+        try second.write(to: local, options: .atomic)
+        await model.refreshEdits()
+        model.offerPendingOverwrite()
+        try await waitForIdle(model)
+        let cancelled = try #require(model.overwriteReview)
+        model.dismissOverwrite()
+        model.approveOverwrite(cancelled)
+        model.offerPendingOverwrite()
+        #expect(model.overwriteReview == nil && !model.busy)
+        #expect(try Data(contentsOf: original) == initial)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: remote.path) == [original.lastPathComponent])
+
+        model.prepareOverwrite(try #require(model.editCopies.first))
+        try await waitForIdle(model)
+        let stale = try #require(model.overwriteReview)
+        try third.write(to: local, options: .atomic)
+        model.approveOverwrite(stale)
+        try await waitForIdle(model)
+        #expect(model.error == RemoteEditError.unstableCopy.localizedDescription)
+        #expect(try Data(contentsOf: original) == initial)
+        model.error = nil
+        await model.refreshEdits()
+        model.offerPendingOverwrite()
+        try await waitForIdle(model)
+        model.approveOverwrite(try #require(model.overwriteReview))
+        try await waitForIdle(model)
+        #expect(try Data(contentsOf: original) == third)
+        #expect(try FileManager.default.attributesOfItem(atPath: original.path)[.posixPermissions] as? Int == 0o640)
+        #expect(model.editCopies.first?.dirty == false)
+
+        let fourth = Data("fourth".utf8)
+        try fourth.write(to: local)
+        await model.refreshEdits()
+        model.offerPendingOverwrite()
+        try await waitForIdle(model)
+        model.approveOverwrite(try #require(model.overwriteReview))
+        try await waitForIdle(model)
+        #expect(try Data(contentsOf: original) == fourth)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: remote.path) == [original.lastPathComponent])
     }
 
     @MainActor @Test func selectionSurvivesRefreshAndClearsWhenNoLongerVisible() async throws {
