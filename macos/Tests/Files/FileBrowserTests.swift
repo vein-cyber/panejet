@@ -207,16 +207,28 @@ struct FileBrowserTests {
         #expect(model.location.homeDirectory == FileManager.default.homeDirectoryForCurrentUser.path)
     }
 
-    @MainActor @Test func primaryActionPreviewsFilesAndIgnoresMissingOrHiddenItems() async throws {
+    @MainActor @Test func primaryActionEditsOriginalAndPreviewsIneligibleFiles() async throws {
         let root = try temporaryFolder()
         defer { try? FileManager.default.removeItem(at: root) }
-        try Data("preview content".utf8).write(to: root.appendingPathComponent("file.txt"))
+        let original = root.appendingPathComponent("file.swift")
+        let saved = Data("saved in place".utf8)
+        try Data("original content".utf8).write(to: original)
+        try Data("script fixture".utf8).write(to: root.appendingPathComponent("program.command"))
+        let executable = root.appendingPathComponent("executable.txt")
+        try Data("executable fixture".utf8).write(to: executable)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        try Data([0, 1]).write(to: root.appendingPathComponent("binary.txt"))
         try Data("hidden content".utf8).write(to: root.appendingPathComponent(".hidden"))
-        let model = FileBrowserModel()
+        var opened: [URL] = []
+        let model = FileBrowserModel(openInEditor: { url, application in
+            #expect(application == nil)
+            opened.append(url)
+            try saved.write(to: url, options: .atomic)
+        })
         defer { model.disconnect() }
         model.navigate(root.path)
         try await waitForIdle(model)
-        let file = try #require(model.files.first { $0.name == "file.txt" })
+        let file = try #require(model.files.first { $0.name == "file.swift" })
         let hidden = try #require(model.files.first { $0.name == ".hidden" })
         let invalidSelections: [Set<BrowserFile.ID>] = [[], ["missing"], [hidden.id], [file.id, hidden.id]]
         for ids in invalidSelections {
@@ -224,16 +236,69 @@ struct FileBrowserTests {
             #expect(model.preview == nil)
             #expect(!model.busy)
         }
+
         model.activateFiles([file.id])
         try await waitForIdle(model)
-        #expect(model.preview?.name == "file.txt")
-        #expect(model.preview?.text == "preview content")
+        #expect(opened.map { $0.resolvingSymlinksInPath() } == [original.resolvingSymlinksInPath()])
+        #expect(try Data(contentsOf: original) == saved)
+        #expect(model.preview == nil)
         #expect(model.selectedFileID == file.id)
-        model.preview = nil
+        model.refreshAfterLocalEdit()
+        try await waitForIdle(model)
+        model.activateFiles([file.id])
+        try await waitForIdle(model)
+        #expect(opened.count == 2)
+
+        for name in ["program.command", "executable.txt", "binary.txt"] {
+            let protected = try #require(model.files.first { $0.name == name })
+            model.activateFiles([protected.id])
+            try await waitForIdle(model)
+            #expect(model.preview?.name == name)
+            #expect(opened.count == 2)
+        }
         model.filter = "no matches"
         model.activateFiles([file.id])
         #expect(model.preview == nil)
         #expect(model.selectedFileID == nil)
+    }
+
+    @MainActor @Test func remotePrimaryActionReusesEditedCopyAcrossDirectories() async throws {
+        let root = try temporaryFolder()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let remote = root.appendingPathComponent("remote")
+        let other = remote.appendingPathComponent("other")
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        let original = remote.appendingPathComponent("file.txt")
+        let source = Data("original".utf8)
+        let modified = Data("still pending".utf8)
+        try source.write(to: original)
+        let store = RemoteEditStore(location: root.appendingPathComponent("edits"))
+        let binding = UUID()
+        var opened: [URL] = []
+        let model = FileBrowserModel(edits: store, openInEditor: { url, _ in opened.append(url) }) { _ in
+            SFTPClient(transport: try SFTPTransport(executable: "/usr/libexec/sftp-server", arguments: ["-d", remote.path]),
+                       editConnectionID: binding)
+        }
+        defer { model.disconnect() }
+        model.observeTerminal(.ssh(SSHFileConnection(host: "fixture-host")), directory: nil)
+        try await waitForIdle(model)
+        model.activateFiles([try #require(model.files.first { $0.name == "file.txt" }).id])
+        try await waitForIdle(model)
+        let copy = try #require(opened.first)
+        #expect(copy.resolvingSymlinksInPath() != original.resolvingSymlinksInPath())
+        try modified.write(to: copy, options: .atomic)
+        model.activateFiles([try #require(model.files.first { $0.name == "other" }).id])
+        try await waitForIdle(model)
+        #expect(URL(fileURLWithPath: model.path).resolvingSymlinksInPath() == other.resolvingSymlinksInPath())
+        model.navigate(remote.path)
+        try await waitForIdle(model)
+        model.activateFiles([try #require(model.files.first { $0.name == "file.txt" }).id])
+        try await waitForIdle(model)
+        #expect(opened == [copy, copy])
+        #expect(try Data(contentsOf: copy) == modified)
+        #expect(try Data(contentsOf: original) == source)
+        let recovered = try await store.copies()
+        #expect(recovered.count == 1 && recovered.first?.dirty == true)
     }
 
     @MainActor @Test func selectionSurvivesRefreshAndClearsWhenNoLongerVisible() async throws {

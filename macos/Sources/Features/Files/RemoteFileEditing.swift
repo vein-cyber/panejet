@@ -20,11 +20,19 @@ enum RemoteEditError: LocalizedError {
 
 enum RemoteEditContent {
     static let limit = 8 * 1_024 * 1_024
-    static let suffixes: Set<String> = ["txt", "md", "markdown", "csv", "tsv", "log", "ini", "conf", "cfg", "json", "yaml", "yml", "toml"]
+    static let suffixes: Set<String> = [
+        "txt", "md", "markdown", "csv", "tsv", "log", "ini", "conf", "cfg", "json", "yaml", "yml", "toml",
+        "c", "h", "cpp", "hpp", "swift", "zig", "rs", "go", "py", "rb", "js", "ts", "jsx", "tsx", "css", "sql",
+        "sh", "bash", "zsh", "fish",
+    ]
+
+    static func acceptsName(_ name: String) -> Bool {
+        let suffix = (name as NSString).pathExtension.lowercased()
+        return suffix.isEmpty || suffixes.contains(suffix)
+    }
 
     static func accepts(_ file: BrowserFile) -> Bool {
-        let suffix = (file.name as NSString).pathExtension.lowercased()
-        return (suffix.isEmpty || suffixes.contains(suffix)) && file.kind == .file && file.size <= limit &&
+        acceptsName(file.name) && file.kind == .file && file.size <= limit &&
             file.modificationTime != nil && file.ownership != nil &&
             file.permissions.map { $0 & 0o7111 == 0 } == true
     }
@@ -136,17 +144,26 @@ actor RemoteEditStore {
         }.sorted { ($0.record.host, $0.record.path, $0.id.uuidString) < ($1.record.host, $1.record.path, $1.id.uuidString) }
     }
 
+    func existing(path: String, connectionID: UUID) throws -> RemoteEditRecord? {
+        try existing(path: path, connectionID: connectionID, in: root())
+    }
+
+    private func existing(path: String, connectionID: UUID, in root: Directory) throws -> RemoteEditRecord? {
+        for name in try FileManager.default.contentsOfDirectory(atPath: root.url.path) {
+            guard let id = UUID(uuidString: name), let record = try? load(id, root: root),
+                  record.connectionID == connectionID, record.path.utf8.elementsEqual(path.utf8) else { continue }
+            return record
+        }
+        return nil
+    }
+
     func create(
         host: String, path: String, connectionID: UUID, surfaceID: UUID?,
         version: RemoteEditVersion, bytes: Data
     ) throws -> RemoteEditRecord {
         let root = try root()
+        if let record = try existing(path: path, connectionID: connectionID, in: root) { return record }
         let names = try FileManager.default.contentsOfDirectory(atPath: root.url.path)
-        for name in names {
-            guard let id = UUID(uuidString: name), let record = try? load(id, root: root),
-                  record.connectionID == connectionID, record.path.utf8.elementsEqual(path.utf8) else { continue }
-            return record
-        }
         guard names.filter({ UUID(uuidString: $0) != nil }).count < 32 else { throw RemoteEditError.capacity }
         let id = UUID()
         let name = (path as NSString).lastPathComponent

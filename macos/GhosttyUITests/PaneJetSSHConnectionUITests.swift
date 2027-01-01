@@ -406,6 +406,53 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
     }
 
     @MainActor
+    func testLocalDoubleClickSavesOriginalAndPreviewKeepsListKeys() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let name = "local-edit-fixture.txt"
+        let original = root.appendingPathComponent(name)
+        try Data("preview before editing".utf8).write(to: original)
+        try updateConfig("""
+        command = /bin/zsh
+        working-directory = \(root.path)
+        window-save-state = never
+        confirm-close-surface = false
+        """)
+        let app = try ghosttyApplication(defaultsSuite: "PaneJet.LocalEdit.UITests." + UUID().uuidString)
+        app.launchArguments += ["-AppleLanguages", "(en)", "-fileBrowser.defaultVisible", "YES"]
+        app.launch()
+        defer { app.terminate() }
+        let window = app.windows.firstMatch
+        let row = fileRow(name, in: window)
+        XCTAssertTrue(row.waitForExistence(timeout: 8))
+        let point = row.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5))
+        point.click()
+        app.typeKey(" ", modifierFlags: [])
+        let preview = window.staticTexts["Read-only preview"].firstMatch
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(preview.waitForNonExistence(timeout: 5))
+        app.typeKey(" ", modifierFlags: [])
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        app.typeKey(" ", modifierFlags: [])
+        XCTAssertTrue(preview.waitForNonExistence(timeout: 5))
+
+        point.doubleClick()
+        let editor = XCUIApplication(bundleIdentifier: "com.apple.TextEdit")
+        let document = editor.windows.matching(NSPredicate(format: "title IN %@", [name, "local-edit-fixture"])).firstMatch
+        XCTAssertTrue(document.waitForExistence(timeout: 10))
+        let text = document.textViews.firstMatch
+        XCTAssertTrue(text.waitForExistence(timeout: 5))
+        text.click()
+        text.typeKey("a", modifierFlags: .command)
+        text.typeText("saved to original")
+        text.typeKey("s", modifierFlags: .command)
+        assertBytes(Data("saved to original".utf8), at: original)
+        document.typeKey("w", modifierFlags: .command)
+    }
+
+    @MainActor
     func testExternalEditSendsOnlyOnRequestAndRecoversAfterRestart() throws {
         guard let path = ProcessInfo.processInfo.environment["PANEJET_SSH_EDIT_FIXTURE"] else {
             throw XCTSkip("Run with a dedicated OpenSSH loopback fixture.")
@@ -445,10 +492,7 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         assertPath(folder, app: app)
         let row = fileRow(name, in: app.windows.firstMatch)
         XCTAssertTrue(row.waitForExistence(timeout: 5))
-        row.rightClick()
-        let edit = app.menuItems["Edit local copy"].firstMatch
-        XCTAssertTrue(edit.waitForExistence(timeout: 5))
-        edit.click()
+        row.coordinate(withNormalizedOffset: CGVector(dx: 0.4, dy: 0.5)).doubleClick()
 
         let editor = XCUIApplication(bundleIdentifier: "com.apple.TextEdit")
         let document = editor.windows[name].firstMatch
@@ -463,17 +507,14 @@ final class PaneJetSSHConnectionUITests: GhosttyCustomConfigCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
 
         app.activate()
-        let copies = app.windows.firstMatch.buttons["fileBrowserEditCopies"].firstMatch
-        XCTAssertTrue(copies.waitForExistence(timeout: 5))
-        copies.click()
-        let send = app.buttons["fileBrowserSendRemoteCopy"].firstMatch
+        let send = app.windows.firstMatch.buttons["fileBrowserSendSelectedEdit"].firstMatch
         XCTAssertTrue(send.waitForExistence(timeout: 8))
         capture(app.windows.firstMatch, name: "manual-remote-edit")
         send.click()
         let written = NSPredicate { _, _ in (try? Data(contentsOf: output)) == Data("changed locally".utf8) }
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: written, object: nil)], timeout: 12), .completed)
         XCTAssertEqual(try Data(contentsOf: original), Data("original".utf8))
-        XCTAssertTrue(app.staticTexts["Your saved edits were sent."].firstMatch.waitForExistence(timeout: 8))
+        XCTAssertTrue(send.waitForNonExistence(timeout: 8))
 
         editor.activate()
         text.click()

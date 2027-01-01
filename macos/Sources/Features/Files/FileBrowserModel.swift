@@ -6,8 +6,10 @@ final class FileBrowserModel: ObservableObject {
     struct Preview: Identifiable {
         let id = UUID()
         let name: String
-        let text: String?
-        let truncated: Bool
+        var text: String? = nil
+        var truncated = false
+        var isDirectory = false
+        var loading = false
     }
 
     struct Target: Sendable {
@@ -35,7 +37,9 @@ final class FileBrowserModel: ObservableObject {
     }
     @Published private(set) var isEditingPath = false
     @Published var pathDraft = ""
-    @Published var selectedFileID: BrowserFile.ID?
+    @Published var selectedFileID: BrowserFile.ID? {
+        didSet { if selectedFileID != oldValue { preview = nil } }
+    }
     @Published private(set) var remoteHost: String? {
         didSet { if remoteHost != oldValue { cancelEditingPath() } }
     }
@@ -51,7 +55,8 @@ final class FileBrowserModel: ObservableObject {
     @Published private(set) var interruptedUploads: [InterruptedUpload] = []
     @Published var preview: Preview?
     @Published private(set) var editCopies: [RemoteEditCopy] = []
-    private let edits = RemoteEditStore.shared
+    private let edits: RemoteEditStore
+    private let openInEditor: (URL, URL?) async throws -> Void
     private var exportedEdits: [UUID: Data] = [:]
     @Published var showsHidden = false {
         didSet { reconcileSelection() }
@@ -64,6 +69,7 @@ final class FileBrowserModel: ObservableObject {
     private let makeConnection: (SSHFileConnection) throws -> SFTPClient
     private var remote: SFTPClient?
     private var localDirectory: LocalBrowserDirectory?
+    private var editedLocalListing: UUID?
     private var listedRemoteDirectory: BrowserFile?
     private var scope = UUID()
     private var surfaceID: UUID?
@@ -95,7 +101,13 @@ final class FileBrowserModel: ObservableObject {
         return hasRemoteDirectoryReport ? .following : .awaitingReport
     }
 
-    init(makeConnection: @escaping (SSHFileConnection) throws -> SFTPClient = { try SFTPClient(connection: $0) }) {
+    init(
+        edits: RemoteEditStore = .shared,
+        openInEditor: ((URL, URL?) async throws -> Void)? = nil,
+        makeConnection: @escaping (SSHFileConnection) throws -> SFTPClient = { try SFTPClient(connection: $0) }
+    ) {
+        self.edits = edits
+        self.openInEditor = openInEditor ?? Self.openWithWorkspace
         self.makeConnection = makeConnection
     }
 
@@ -326,30 +338,84 @@ final class FileBrowserModel: ObservableObject {
         guard !busy, canBrowse, ids.count == 1,
               let file = visibleFiles.first(where: { ids.contains($0.id) }) else { return }
         selectedFileID = file.id
+        preview = nil
+        switch file.kind {
+        case .directory:
+            navigate(file.path)
+        case .symbolicLink:
+            showPreview(file, navigateLinkedFolder: true)
+        case .file where remote?.editConnectionID != nil:
+            startEdit(file)
+        case .file where remote == nil:
+            openLocalFile(file)
+        default:
+            showPreview(file)
+        }
+    }
+
+    func togglePreview() {
+        if preview != nil { preview = nil; return }
+        guard let file = visibleFiles.first(where: { $0.id == selectedFileID }) else { return }
         showPreview(file)
     }
 
-    func showPreview(_ file: BrowserFile) {
-        guard !busy, canBrowse else { return }
-        if file.isDirectory { navigate(file.path); return }
-        let remote = remote
-        if file.kind == .symbolicLink { consumeDirectoryReport() }
-        execute {
-            let target: BrowserFile
-            if file.kind == .symbolicLink {
-                if let remote { target = try await remote.resolve(file.path) } else { target = try await self.local.resolve(file.path) }
-            } else { target = file }
-            try Task.checkCancellation()
-            if target.isDirectory {
-                try await self.loadDirectory(target.path, remote: remote)
-                return
-            }
-            guard target.kind == .file else { throw FileBrowserError.notRegularFile }
-            let data: Data
-            if let remote { data = try await remote.preview(target.path) } else { data = try await self.local.preview(target.path) }
-            try Task.checkCancellation()
-            self.preview = Preview(name: file.name, text: BrowserPath.preview(data), truncated: target.size > UInt64(data.count))
+    func showPreview(_ file: BrowserFile, navigateLinkedFolder: Bool = false) {
+        guard !busy, canBrowse, visibleFiles.contains(file) else { return }
+        if file.isDirectory {
+            preview = Preview(name: file.name, isDirectory: true)
+            return
         }
+        let placeholder = Preview(name: file.name, loading: true)
+        preview = placeholder
+        let remote = remote
+        if file.kind == .symbolicLink && navigateLinkedFolder { consumeDirectoryReport() }
+        execute {
+            do {
+                let target: BrowserFile
+                if file.kind == .symbolicLink {
+                    if let remote { target = try await remote.resolve(file.path) } else { target = try await self.local.resolve(file.path) }
+                } else { target = file }
+                try Task.checkCancellation()
+                guard self.preview?.id == placeholder.id else { return }
+                if target.isDirectory && navigateLinkedFolder {
+                    self.preview = nil
+                    try await self.loadDirectory(target.path, remote: remote)
+                    return
+                }
+                let content = try await self.readPreview(target, name: file.name, remote: remote)
+                if self.preview?.id == placeholder.id { self.preview = content }
+            } catch {
+                if self.preview?.id == placeholder.id { self.preview = nil }
+                throw error
+            }
+        }
+    }
+
+    private func readPreview(_ target: BrowserFile, name: String, remote: SFTPClient?) async throws -> Preview {
+        guard target.kind == .file else { return Preview(name: name, isDirectory: target.isDirectory) }
+        let data: Data
+        if let remote { data = try await remote.preview(target.path) } else { data = try await local.preview(target.path) }
+        try Task.checkCancellation()
+        return Preview(name: name, text: BrowserPath.preview(data), truncated: target.size > UInt64(data.count))
+    }
+
+    private func openLocalFile(_ file: BrowserFile) {
+        guard let item = captureItem(file), let directory = item.target.local else { return }
+        execute {
+            if let url = try await self.local.editorURL(for: item.file, in: directory) {
+                try self.verifyLocalEntry(item, in: directory)
+                self.editedLocalListing = item.target.scope
+                try await self.openInEditor(url, nil)
+            } else {
+                self.preview = try await self.readPreview(file, name: file.name, remote: nil)
+            }
+        }
+    }
+
+    func refreshAfterLocalEdit() {
+        guard editedLocalListing == scope, let target = captureTarget(), target.local != nil else { return }
+        editedLocalListing = nil
+        execute { try await self.reload(target) }
     }
 
     func refreshEdits() async {
@@ -363,21 +429,27 @@ final class FileBrowserModel: ObservableObject {
     }
 
     func startEdit(_ file: BrowserFile) {
-        if let copy = editCopy(for: file) { openEdit(copy.id); return }
-        guard let item = captureItem(file), let client = item.target.remote else { return }
-        guard let connectionID = client.editConnectionID else {
-            error = RemoteEditError.connection.localizedDescription
-            return
-        }
-        guard RemoteEditContent.accepts(file) else {
-            error = RemoteEditError.unsupportedFile.localizedDescription
-            return
-        }
+        guard let item = captureItem(file), let client = item.target.remote,
+              let connectionID = client.editConnectionID else { showPreview(file); return }
         let host = remoteHost ?? ""
         execute(transfer: client) {
+            if let record = try await self.edits.existing(path: file.path, connectionID: connectionID) {
+                try await self.launchEditor(record.id, application: nil)
+                return
+            }
+            guard RemoteEditContent.accepts(file) else {
+                self.preview = try await self.readPreview(file, name: file.name, remote: client)
+                return
+            }
             try await client.verifyDirectory(item.target.path, expected: item.target.remoteDirectory)
             try await client.verifyEntry(item.file)
-            let source = try await client.editSource(file.path)
+            let source: (version: RemoteEditVersion, bytes: Data)
+            do {
+                source = try await client.editSource(file.path)
+            } catch RemoteEditError.unsupportedFile {
+                self.preview = try await self.readPreview(file, name: file.name, remote: client)
+                return
+            }
             // SFTP timestamps have only second resolution. Compare complete reads.
             guard try await client.editSource(file.path).version == source.version else { throw RemoteEditError.remoteChanged }
             try Task.checkCancellation()
@@ -393,6 +465,10 @@ final class FileBrowserModel: ObservableObject {
     private func launchEditor(_ id: UUID, application: URL?) async throws {
         let url = try await edits.editorURL(id)
         try Task.checkCancellation()
+        try await openInEditor(url, application)
+    }
+
+    private static func openWithWorkspace(_ url: URL, application: URL?) async throws {
         let workspace = NSWorkspace.shared
         guard let editor = application ?? workspace.urlForApplication(withBundleIdentifier: "com.apple.TextEdit") else {
             throw RemoteEditError.unsupportedFile

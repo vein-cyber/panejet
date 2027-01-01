@@ -50,6 +50,20 @@ struct FileBrowserView: View {
             .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 5))
             .padding(.horizontal, 10).padding(.bottom, 6)
             FileBrowserDropArea(model: model) { fileList }
+                .overlay {
+                    if let preview = model.preview { quickPreview(preview).padding(6) }
+                }
+            if let copy = selectedPendingEdit {
+                Divider()
+                HStack {
+                    Text("Edits ready to send").font(.caption).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Send remote copy") { model.publishEdit(copy, name: model.suggestedEditName(copy)) }
+                        .disabled(model.busy)
+                        .help(Text(verbatim: model.suggestedEditName(copy)))
+                        .accessibilityIdentifier("fileBrowserSendSelectedEdit")
+                }.padding(8)
+            }
             if let upload = model.interruptedUploads.first {
                 Divider()
                 VStack(alignment: .leading, spacing: 6) {
@@ -74,6 +88,9 @@ struct FileBrowserView: View {
                 do { try await Task.sleep(for: .seconds(2)) } catch { break }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            model.refreshAfterLocalEdit()
+        }
         .onChange(of: showsHidden) { model.showsHidden = $0 }
         .onChange(of: model.isEditingPath) { pathFocused = $0 }
         .onChange(of: pathFocused) { if !$0, model.isEditingPath { model.cancelEditingPath() } }
@@ -82,7 +99,7 @@ struct FileBrowserView: View {
         ) { if let nameAction { nameForm(nameAction) } }
         .sheet(isPresented: $showsRemoteIntegration) { remoteIntegrationForm }
         .sheet(isPresented: $showsEdits) { editCopiesSheet }
-        .sheet(item: $model.preview) { preview in previewSheet(preview) }
+        .onDisappear { model.preview = nil }
         .alert("File operation failed", isPresented: Binding(
             get: { !showsEdits && model.error != nil }, set: { if !$0, !showsEdits { model.error = nil } })
         ) {
@@ -153,7 +170,7 @@ struct FileBrowserView: View {
                 contextMenu(file)
             }
         } primaryAction: { model.activateFiles($0) }
-        .listStyle(.plain).scrollContentBackground(.hidden).disabled(model.busy)
+        .listStyle(.plain).scrollContentBackground(.hidden)
         .environment(\.defaultMinListRowHeight, 24)
         .overlay {
             if model.visibleFiles.isEmpty && !model.busy {
@@ -270,8 +287,16 @@ struct FileBrowserView: View {
     }
 
     @ViewBuilder private func contextMenu(_ file: BrowserFile) -> some View {
-        Button(LocalizedStringKey(file.isDirectory ? "Open folder" : file.kind == .symbolicLink ? "Open linked item" : "Preview file")) {
-            model.showPreview(file)
+        if file.kind == .file || file.kind == .symbolicLink || file.isDirectory {
+            Button(LocalizedStringKey(file.isDirectory ? "Open folder" : "Open file")) {
+                model.activateFiles([file.id])
+            }
+        }
+        if !file.isDirectory {
+            Button("Preview file") {
+                model.selectedFileID = file.id
+                model.showPreview(file)
+            }
         }
         Button("Copy path") { copyPath(file) }
         if model.remoteHost == nil {
@@ -279,12 +304,8 @@ struct FileBrowserView: View {
         } else if file.kind == .file || file.kind == .symbolicLink {
             Button("Download file") { download(file) }
         }
-        if model.remoteHost != nil, file.kind == .file, RemoteEditContent.accepts(file) {
-            if let copy = model.editCopy(for: file) {
-                Button("Manage edit copy") { selectEdit(copy); showsEdits = true }
-            } else {
-                Button("Edit local copy") { model.startEdit(file) }
-            }
+        if let copy = model.editCopy(for: file) {
+            Button("Manage edit copy") { selectEdit(copy); showsEdits = true }
         }
         Divider()
         Button("Rename") { startRenaming(file) }
@@ -445,22 +466,42 @@ struct FileBrowserView: View {
         }.padding(20).frame(width: 340)
     }
 
-    private func previewSheet(_ preview: FileBrowserModel.Preview) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private var selectedPendingEdit: RemoteEditCopy? {
+        guard let file = model.visibleFiles.first(where: { $0.id == model.selectedFileID }),
+              let copy = model.editCopy(for: file), copy.dirty, copy.record.attempt == nil,
+              model.editConnectionIsCurrent(copy) else { return nil }
+        return copy
+    }
+
+    private func quickPreview(_ preview: FileBrowserModel.Preview) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Text(verbatim: preview.name).font(.headline).lineLimit(1)
                 Spacer()
-                Button("Close") { model.preview = nil }.keyboardShortcut(.cancelAction)
+                Button { model.preview = nil } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.plain).focusable(false).accessibilityLabel("Close")
             }
-            if let text = preview.text {
+            if preview.loading {
+                ProgressView().controlSize(.small)
+                Spacer()
+            } else if preview.isDirectory {
+                Label("Folder", systemImage: "folder")
+                Spacer()
+            } else if let text = preview.text {
                 ScrollView([.vertical, .horizontal]) {
                     Text(verbatim: text).font(.system(.body, design: .monospaced))
-                        .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 if preview.truncated { Text("Preview limited to the first 256 KiB.").foregroundStyle(.secondary) }
-            } else { Text("This file is not UTF-8 text and cannot be previewed.") }
+            } else {
+                Text("This file is not UTF-8 text and cannot be previewed.")
+                Spacer()
+            }
             Text("Read-only preview").font(.caption).foregroundStyle(.secondary)
-        }.padding(16).frame(minWidth: 500, idealWidth: 700, minHeight: 320, idealHeight: 500)
+        }
+        .padding(12).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 9))
+        .accessibilityIdentifier("fileBrowserQuickPreview")
     }
 
     private func icon(_ file: BrowserFile) -> String {
@@ -528,6 +569,15 @@ struct FileBrowserView: View {
     private func handleListKey(_ event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection([.command, .shift, .option, .control])
         let key = event.charactersIgnoringModifiers?.lowercased()
+        if flags.isEmpty, event.keyCode == 49 {
+            guard model.preview != nil || model.selectedFileID != nil else { return false }
+            if !event.isARepeat { model.togglePreview() }
+            return true
+        }
+        if flags.isEmpty, event.keyCode == 53, model.preview != nil {
+            model.preview = nil
+            return true
+        }
         if flags == .command, key == "r", model.canRefresh { model.refresh(); return true }
         guard !model.busy, model.canBrowse else { return false }
         if key == "n" {
